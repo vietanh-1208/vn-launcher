@@ -5,7 +5,9 @@ use crate::modloader::ensure_forge_or_neoforge;
 use crate::modrinth::{has_mod, install_project, ContentKind};
 use crate::mojang::{build_http_client, ensure_vanilla_version};
 use crate::optimizer::{
-    apply_offline_skin, build_jvm_args, ensure_high_perf_gpu, patch_bobby, patch_distant_horizons, prepare_game_dir,
+    apply_offline_skin, build_jvm_args_for_dir, ensure_distant_horizons_render_distance,
+    ensure_high_perf_gpu, has_distant_horizons_mod, patch_bobby, patch_distant_horizons,
+    prepare_game_dir,
     HardwareInfo,
 };
 use std::collections::HashSet;
@@ -147,6 +149,9 @@ fn prepare_and_launch_inner(
     }
 
     prepare_game_dir(&game_dir)?;
+    if has_distant_horizons_mod(&game_dir) {
+        let _ = ensure_distant_horizons_render_distance(&game_dir);
+    }
     if instance.loader == ModLoader::Fabric {
         if has_mod(&game_dir, "bobby") {
             patch_bobby(&game_dir, instance.lod_render_distance);
@@ -172,13 +177,17 @@ fn prepare_and_launch_inner(
         }
     }
 
-    let mut args = build_jvm_args(instance, java_major, &vanilla.natives_dir, hw);
+    let libs_abs = crate::modloader::abs_libraries_dir(&shared_dir);
+    let mut args = build_jvm_args_for_dir(instance, &game_dir, java_major, &vanilla.natives_dir, hw);
     args.extend(extra_jvm_args);
+    if !args.iter().any(|a| a.starts_with("-DlibraryDirectory=")) {
+        args.push(format!("-DlibraryDirectory={}", libs_abs.to_string_lossy()));
+    }
     if let Some(ref agent) = account.javaagent_arg {
         args.push(agent.clone());
     }
     args.push("-cp".into());
-    let cp_sep = if cfg!(windows) { ";" } else { ":" };
+    let cp_sep = crate::modloader::classpath_separator();
     args.push(
         classpath
             .iter()

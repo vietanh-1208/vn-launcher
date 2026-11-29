@@ -14,8 +14,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nguyễn Trọng Việt Anh (Vanh)")]
 [assembly: AssemblyProduct("VN Launcher")]
 [assembly: AssemblyCopyright("Copyright © 2026 Nguyễn Trọng Việt Anh (Vanh)")]
-[assembly: AssemblyVersion("2.5.1.0")]
-[assembly: AssemblyFileVersion("2.5.1.0")]
+[assembly: AssemblyVersion("2.5.2.0")]
+[assembly: AssemblyFileVersion("2.5.2.0")]
 
 namespace VNLauncherSetup
 {
@@ -468,6 +468,17 @@ namespace VNLauncherSetup
                         resStream.CopyTo(fs);
                     }
                 }
+                using (Stream dllStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("WebView2Loader.dll"))
+                {
+                    if (dllStream != null)
+                    {
+                        string targetDll = Path.Combine(targetDir, "WebView2Loader.dll");
+                        using (FileStream fs = new FileStream(targetDll, FileMode.Create, FileAccess.Write))
+                        {
+                            dllStream.CopyTo(fs);
+                        }
+                    }
+                }
                 Thread.Sleep(300);
 
                 LogStep(60, "Đang cấu hình thư mục dữ liệu trong AppData...", "Lưu cấu hình: %APPDATA%\\VNLauncher\\vn_launcher_config.json");
@@ -592,12 +603,22 @@ namespace VNLauncherSetup
                         res.CopyTo(fs);
                     }
                 }
+                using (Stream dllRes = Assembly.GetExecutingAssembly().GetManifestResourceStream("WebView2Loader.dll"))
+                {
+                    if (dllRes != null)
+                    {
+                        using (FileStream fs = File.Create(Path.Combine(targetDir, "WebView2Loader.dll")))
+                        {
+                            dllRes.CopyTo(fs);
+                        }
+                    }
+                }
 
                 try
                 {
                     using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VNLauncher"))
                     {
-                        if (k != null) k.SetValue("DisplayVersion", "2.5.1");
+                        if (k != null) k.SetValue("DisplayVersion", "2.5.2");
                     }
                 }
                 catch { }

@@ -44,6 +44,13 @@ pub fn install_windows_app(app_version: &str, force_shortcuts: bool) {
         if should_copy {
             let _ = fs::copy(&cur_exe, &target_exe);
         }
+        if let Some(cur_dir) = cur_exe.parent() {
+            let src_dll = cur_dir.join("WebView2Loader.dll");
+            let dst_dll = target_dir.join("WebView2Loader.dll");
+            if src_dll.exists() && (!dst_dll.exists() || should_copy) {
+                let _ = fs::copy(&src_dll, &dst_dll);
+            }
+        }
     }
 
     let start_lnk = start_menu_shortcut_path();

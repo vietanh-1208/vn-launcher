@@ -676,7 +676,7 @@ fn stage_inventory_hud_candidate(
 
     let resp = client
         .get(CF_INVENTORY_HUD_API)
-        .header("User-Agent", "VN-Launcher/2.5.1")
+        .header("User-Agent", "VN-Launcher/2.5.2")
         .timeout(Duration::from_secs(15))
         .send()
         .map_err(|e| format!("Không kết nối được CurseForge: {}", e))?;

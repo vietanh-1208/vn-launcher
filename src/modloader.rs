@@ -198,7 +198,7 @@ pub fn ensure_forge_or_neoforge(
         .ok_or_else(|| format!("Thiếu mainClass trong {}.json", version_id))?
         .to_string();
 
-    let libs_dir = shared_dir.join("libraries");
+    let libs_dir = abs_libraries_dir(shared_dir);
     let mut jars: Vec<(String, PathBuf)> = Vec::new();
     if let Some(libs) = val["libraries"].as_array() {
         for lib in libs {
@@ -216,28 +216,8 @@ pub fn ensure_forge_or_neoforge(
         }
     }
 
-    let subst = |s: &str| -> String {
-        s.replace("${library_directory}", &libs_dir.to_string_lossy())
-            .replace("${classpath_separator}", ";")
-            .replace("${version_name}", &version_id)
-    };
-
-    let mut extra_jvm_args = Vec::new();
-    if let Some(jvm_arr) = val["arguments"]["jvm"].as_array() {
-        for item in jvm_arr {
-            if let Some(s) = item.as_str() {
-                extra_jvm_args.push(subst(s));
-            }
-        }
-    }
-    let mut extra_game_args = Vec::new();
-    if let Some(game_arr) = val["arguments"]["game"].as_array() {
-        for item in game_arr {
-            if let Some(s) = item.as_str() {
-                extra_game_args.push(subst(s));
-            }
-        }
-    }
+    let extra_jvm_args = parse_mc_arguments_array(val["arguments"]["jvm"].as_array(), &libs_dir, &version_id);
+    let extra_game_args = parse_mc_arguments_array(val["arguments"]["game"].as_array(), &libs_dir, &version_id);
 
     Ok(ModdedSpec {
         main_class,
@@ -245,4 +225,112 @@ pub fn ensure_forge_or_neoforge(
         extra_jvm_args,
         extra_game_args,
     })
+}
+
+/// Returns an OS-native absolute path (without Windows `\\?\` verbatim prefix) for `libraries`.
+pub fn abs_libraries_dir(shared_dir: &Path) -> PathBuf {
+    let libs_dir = shared_dir.join("libraries");
+    std::path::absolute(&libs_dir).unwrap_or(libs_dir)
+}
+
+pub fn classpath_separator() -> &'static str {
+    if cfg!(windows) { ";" } else { ":" }
+}
+
+pub fn substitute_mc_placeholders(s: &str, libs_dir: &Path, version_id: &str) -> String {
+    s.replace("${library_directory}", &libs_dir.to_string_lossy())
+        .replace("${classpath_separator}", classpath_separator())
+        .replace("${version_name}", version_id)
+}
+
+fn rule_matches_current_os(item: &Value) -> bool {
+    let Some(rules) = item["rules"].as_array() else {
+        return true;
+    };
+    let cur_os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    };
+    let mut allowed = false;
+    for r in rules {
+        let action = r["action"].as_str().unwrap_or("allow");
+        let os_match = match r["os"]["name"].as_str() {
+            Some(name) => name == cur_os,
+            None => true,
+        };
+        if os_match {
+            allowed = action == "allow";
+        }
+    }
+    allowed
+}
+
+pub fn parse_mc_arguments_array(arr: Option<&Vec<Value>>, libs_dir: &Path, version_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(items) = arr else { return out };
+    for item in items {
+        if let Some(s) = item.as_str() {
+            out.push(substitute_mc_placeholders(s, libs_dir, version_id));
+        } else if item.is_object() && rule_matches_current_os(item) {
+            if let Some(s) = item["value"].as_str() {
+                out.push(substitute_mc_placeholders(s, libs_dir, version_id));
+            } else if let Some(vs) = item["value"].as_array() {
+                for v in vs {
+                    if let Some(s) = v.as_str() {
+                        out.push(substitute_mc_placeholders(s, libs_dir, version_id));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_forge_placeholders_and_abs_library_directory() {
+        let libs = abs_libraries_dir(Path::new("relative_shared"));
+        assert!(libs.is_absolute(), "libraries dir must be resolved to an absolute path");
+        assert!(
+            !libs.to_string_lossy().starts_with(r"\\?\"),
+            "must not emit Windows verbatim \\\\?\\ prefix to Java"
+        );
+
+        let val: Value = serde_json::json!({
+            "id": "1.20.1-forge-47.4.28",
+            "arguments": {
+                "jvm": [
+                    "-Djava.net.preferIPv6Addresses=system",
+                    "-DignoreList=bootstraplauncher,${version_name}.jar",
+                    "-p",
+                    "${library_directory}/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar${classpath_separator}${library_directory}/cpw/mods/securejarhandler/2.1.10/securejarhandler-2.1.10.jar",
+                    {
+                        "rules": [{"action": "allow", "os": {"name": "windows"}}],
+                        "value": "-DlibraryDirectory=${library_directory}"
+                    }
+                ],
+                "game": [
+                    "--fml.mcVersion", "1.20.1",
+                    "--fml.forgeVersion", "${version_name}",
+                    "--fml.libDir", "${library_directory}"
+                ]
+            }
+        });
+
+        let jvm = parse_mc_arguments_array(val["arguments"]["jvm"].as_array(), &libs, "1.20.1-forge-47.4.28");
+        let game = parse_mc_arguments_array(val["arguments"]["game"].as_array(), &libs, "1.20.1-forge-47.4.28");
+        let libs_str = libs.to_string_lossy().to_string();
+        assert!(jvm.iter().any(|a| a.contains(&format!("bootstraplauncher,1.20.1-forge-47.4.28.jar"))));
+        assert!(jvm.iter().any(|a| a.contains(&libs_str) && a.contains(classpath_separator())));
+        assert!(!jvm.iter().any(|a| a.contains("${")));
+        assert!(!game.iter().any(|a| a.contains("${")));
+        assert!(game.iter().any(|a| a == &libs_str));
+        assert!(game.iter().any(|a| a == "1.20.1-forge-47.4.28"));
+    }
 }

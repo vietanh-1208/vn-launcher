@@ -164,6 +164,77 @@ pub fn recommended_ram_for_profile(eff: EffectiveProfile, hw: &HardwareInfo) -> 
     target.max(1536)
 }
 
+/// Checks whether `game_dir/mods` contains any `.jar` file whose name includes `DistantHorizons` (case-insensitive).
+pub fn has_distant_horizons_mod(game_dir: &Path) -> bool {
+    let mods_dir = game_dir.join("mods");
+    fs::read_dir(mods_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.ends_with(".jar") && n.contains("distanthorizons")
+        })
+}
+
+/// Adjusts `options.txt` `renderDistance` to `8` when Distant Horizons is present and `renderDistance > 12` or unset.
+pub fn ensure_distant_horizons_render_distance(game_dir: &Path) -> Result<bool, String> {
+    let options = game_dir.join("options.txt");
+    let existing = fs::read_to_string(&options).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut changed = false;
+    for raw in existing.lines() {
+        if let Some((k, v)) = raw.split_once(':') {
+            if k.trim() == "renderDistance" {
+                found = true;
+                let cur = v.trim().parse::<u32>().ok();
+                if cur.map(|rd| rd > 12).unwrap_or(true) {
+                    lines.push("renderDistance:8".into());
+                    changed = true;
+                } else {
+                    lines.push(raw.to_string());
+                }
+                continue;
+            }
+        }
+        lines.push(raw.to_string());
+    }
+    if !found {
+        lines.push("renderDistance:8".into());
+        changed = true;
+    }
+    if changed {
+        if let Some(parent) = options.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        fs::write(&options, out).map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
+/// JVM arguments tuned per hardware tier (Low / Balanced / High), automatically enabling
+/// Generational ZGC when Distant Horizons is installed on Java 21+.
+pub fn build_jvm_args_for_dir(
+    instance: &InstanceConfig,
+    game_dir: &Path,
+    java_major: u32,
+    natives_dir: &Path,
+    hw: &HardwareInfo,
+) -> Vec<String> {
+    if !instance.use_zgc && java_major >= 21 && has_distant_horizons_mod(game_dir) {
+        let mut tuned = instance.clone();
+        tuned.use_zgc = true;
+        return build_jvm_args(&tuned, java_major, natives_dir, hw);
+    }
+    build_jvm_args(instance, java_major, natives_dir, hw)
+}
+
 /// JVM arguments tuned per hardware tier (Low / Balanced / High).
 pub fn build_jvm_args(
     instance: &InstanceConfig,
@@ -644,6 +715,41 @@ mod tests {
         assert!(updated.contains("renderDistance:64"), "Bobby renderDistance must not be lowered");
         assert!(updated.contains("particles:2"));
         assert!(updated.contains("entityShadows:false"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_distant_horizons_auto_zgc_and_render_distance() {
+        let dir = std::env::temp_dir().join(format!("vn_test_dh_opt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("mods")).unwrap();
+        fs::write(dir.join("mods").join("DistantHorizons-2.3.2-b-1.21.1.jar"), b"dummy").unwrap();
+        assert!(has_distant_horizons_mod(&dir));
+
+        let inst = InstanceConfig::new("DH", "1.21.1", crate::config::ModLoader::Fabric);
+        let hw = HardwareInfo { ram_mb: 16384, has_dedicated_gpu: true, ..Default::default() };
+        let args = build_jvm_args_for_dir(&inst, &dir, 21, Path::new("natives"), &hw);
+        assert!(args.iter().any(|a| a == "-XX:+UseZGC"));
+        assert!(args.iter().any(|a| a == "-XX:+ZGenerational"));
+        assert!(!args.iter().any(|a| a == "-XX:+UseG1GC"));
+
+        // renderDistance > 12 -> lowered to 8
+        fs::write(dir.join("options.txt"), "renderDistance:20\nsimulationDistance:8\n").unwrap();
+        assert!(ensure_distant_horizons_render_distance(&dir).unwrap());
+        let opts = fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(opts.contains("renderDistance:8"));
+        assert!(opts.contains("simulationDistance:8"));
+
+        // renderDistance <= 12 -> preserved
+        fs::write(dir.join("options.txt"), "renderDistance:10\n").unwrap();
+        assert!(!ensure_distant_horizons_render_distance(&dir).unwrap());
+        assert!(fs::read_to_string(dir.join("options.txt")).unwrap().contains("renderDistance:10"));
+
+        // missing renderDistance -> set to 8
+        fs::write(dir.join("options.txt"), "maxFps:260\n").unwrap();
+        assert!(ensure_distant_horizons_render_distance(&dir).unwrap());
+        assert!(fs::read_to_string(dir.join("options.txt")).unwrap().contains("renderDistance:8"));
 
         let _ = fs::remove_dir_all(&dir);
     }

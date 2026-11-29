@@ -506,6 +506,12 @@ impl App {
 
             match result {
                 Ok(mut child) => {
+                    let java_major = java::recommended_java_major(
+                        &instance.mc_version,
+                        java::cached_mc_json_java_major(&cfg.shared_dir(), &instance.mc_version),
+                    );
+                    let runtimes_dir = cfg.runtimes_dir();
+                    let corrupted_java = Arc::new(AtomicBool::new(false));
                     for pipe in [
                         child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
                         child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
@@ -514,12 +520,33 @@ impl App {
                     .flatten()
                     {
                         let logs = Arc::clone(&logs);
+                        let status_log = Arc::clone(&status);
+                        let corrupted_flag = Arc::clone(&corrupted_java);
+                        let rdir = runtimes_dir.clone();
+                        let ctx_log = ctx.clone();
                         thread::spawn(move || {
                             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                                let corrupted_hit = java::detect_corrupted_runtime_log(&line);
                                 if let Ok(mut l) = logs.lock() {
                                     l.push_back(line);
                                     while l.len() > 3000 {
                                         l.pop_front();
+                                    }
+                                }
+                                if let Some(sig) = corrupted_hit {
+                                    if !corrupted_flag.swap(true, Ordering::SeqCst) {
+                                        let _ = java::cleanup_corrupted_java_runtime(&rdir, java_major);
+                                        let notice = format!(
+                                            "⚠ Phát hiện Java {} bị hỏng ({}). Đã tự động dọn dẹp runtime lỗi và sẽ tự tải lại bộ Java sạch ở lần nhấn Chơi tiếp theo.",
+                                            java_major, sig
+                                        );
+                                        if let Ok(mut l) = logs.lock() {
+                                            l.push_back(notice.clone());
+                                        }
+                                        if let Ok(mut s) = status_log.lock() {
+                                            *s = notice;
+                                        }
+                                        ctx_log.request_repaint();
                                     }
                                 }
                             }
@@ -530,8 +557,10 @@ impl App {
                     }
                     running.store(true, Ordering::SeqCst);
                     busy.store(false, Ordering::SeqCst);
-                    if let Ok(mut s) = status.lock() {
-                        *s = format!("Đang chơi Minecraft {}", instance.mc_version);
+                    if !corrupted_java.load(Ordering::SeqCst) {
+                        if let Ok(mut s) = status.lock() {
+                            *s = format!("Đang chơi Minecraft {}", instance.mc_version);
+                        }
                     }
                     ctx.request_repaint();
 
@@ -552,11 +581,18 @@ impl App {
                             running.store(false, Ordering::SeqCst);
                             if let Ok(mut s) = status.lock() {
                                 let by_user = stop_req.swap(false, Ordering::SeqCst);
-                                *s = match code {
-                                    _ if by_user => "Đã dừng game theo yêu cầu.".into(),
-                                    Some(0) | None => "Game đã đóng.".into(),
-                                    Some(c) => format!("Game bị lỗi và đã thoát (mã {}). Xem tab Nhật ký để biết chi tiết.", c),
-                                };
+                                if corrupted_java.load(Ordering::SeqCst) {
+                                    *s = format!(
+                                        "⚠ Đã dọn dẹp Java {} bị hỏng. Bấm Chơi ngay để hệ thống tự tải lại bộ Java sạch.",
+                                        java_major
+                                    );
+                                } else {
+                                    *s = match code {
+                                        _ if by_user => "Đã dừng game theo yêu cầu.".into(),
+                                        Some(0) | None => "Game đã đóng.".into(),
+                                        Some(c) => format!("Game bị lỗi và đã thoát (mã {}). Xem tab Nhật ký để biết chi tiết.", c),
+                                    };
+                                }
                             }
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                             ctx.request_repaint();
