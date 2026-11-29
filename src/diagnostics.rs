@@ -80,6 +80,15 @@ pub fn run_pre_launch_checks(
             seen_ids.insert(key, item.name.clone());
         }
 
+        if let Some(req_java) = crate::modrinth::jar_required_java_major(&item.path) {
+            if req_java > required_java_major {
+                return Err(format!(
+                    "Mod '{}' yêu cầu Java {}+, nhưng phiên bản {} đang dùng Java {}. Hãy tắt hoặc thay bản cũ hơn của mod này trong tab Nội dung.",
+                    item.name, req_java, instance.mc_version, required_java_major
+                ));
+            }
+        }
+
         if let Some(ref detected_loader) = item.loader_hint {
             let mismatch = match instance.loader {
                 ModLoader::Forge => detected_loader == "fabric",

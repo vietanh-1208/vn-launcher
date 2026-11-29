@@ -216,6 +216,8 @@ pub struct SearchHit {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ProjectVersion {
+    #[serde(default)]
+    version_type: Option<String>,
     files: Vec<VersionFile>,
     #[serde(default)]
     dependencies: Vec<Dependency>,
@@ -237,6 +239,7 @@ struct Hashes {
 #[derive(Debug, Clone, Deserialize)]
 struct Dependency {
     project_id: Option<String>,
+    version_id: Option<String>,
     dependency_type: String,
 }
 
@@ -456,6 +459,185 @@ fn shared_mod_cache_dir(target_mods_dir: &Path, mc_version: &str) -> Option<Path
     Some(data_dir.join("shared").join("mod_cache").join(mc_version))
 }
 
+fn fetch_version_by_id(client: &Client, version_id: &str) -> Result<ProjectVersion, String> {
+    let resp = client
+        .get(format!("{}/version/{}", API, version_id))
+        .header("User-Agent", UA)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .map_err(|e| format!("Không kết nối được Modrinth: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Không tìm thấy phiên bản '{}' trên Modrinth (HTTP {})", version_id, resp.status()));
+    }
+    resp.json().map_err(|e| format!("Lỗi đọc phiên bản '{}': {}", version_id, e))
+}
+
+/// Orders Modrinth versions by stability (`release` -> `beta` -> `alpha`), preserving newest-first within each tier.
+fn order_versions_by_stability(versions: &[ProjectVersion]) -> Vec<&ProjectVersion> {
+    let mut releases = Vec::new();
+    let mut betas = Vec::new();
+    let mut others = Vec::new();
+    for v in versions {
+        match v.version_type.as_deref() {
+            Some("release") => releases.push(v),
+            Some("beta") => betas.push(v),
+            _ => others.push(v),
+        }
+    }
+    releases.extend(betas);
+    releases.extend(others);
+    releases
+}
+
+fn parse_java_major_constraint(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix(">=") {
+        rest.trim().split('.').next()?.parse::<u32>().ok()
+    } else if let Some(rest) = s.strip_prefix('>') {
+        rest.trim().split('.').next()?.parse::<u32>().ok().map(|n| n + 1)
+    } else if let Some(rest) = s.trim_start_matches(['^', '~', '=']).split('.').next() {
+        rest.trim().parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+/// Reads `fabric.mod.json` inside a `.jar` to extract `(mod_id, required_java_major)`.
+pub fn jar_fabric_id_and_java(jar_path: &Path) -> (Option<String>, Option<u32>) {
+    let Ok(file) = fs::File::open(jar_path) else {
+        return (None, None);
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return (None, None);
+    };
+    let Ok(mut entry) = archive.by_name("fabric.mod.json") else {
+        return (None, None);
+    };
+    let mut buf = String::new();
+    if entry.read_to_string(&mut buf).is_err() {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&buf) else {
+        return (None, None);
+    };
+    let mod_id = val.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let req_java = val.get("depends").and_then(|d| d.get("java")).and_then(|j| {
+        if let Some(s) = j.as_str() {
+            parse_java_major_constraint(s)
+        } else if let Some(arr) = j.as_array() {
+            arr.iter()
+                .filter_map(|x| x.as_str().and_then(parse_java_major_constraint))
+                .max()
+        } else {
+            None
+        }
+    });
+    (mod_id, req_java)
+}
+
+pub fn jar_required_java_major(jar_path: &Path) -> Option<u32> {
+    jar_fabric_id_and_java(jar_path).1
+}
+
+/// Removes any other `.jar` in `target` that declares the same Fabric `mod_id` (prevents duplicate/conflicting versions).
+fn remove_other_jars_with_mod_id(target: &Path, keep_path: &Path, mod_id: &str) {
+    let Ok(entries) = fs::read_dir(target) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p == keep_path {
+            continue;
+        }
+        let is_jar = p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("jar")).unwrap_or(false);
+        if !is_jar {
+            continue;
+        }
+        if jar_fabric_id_and_java(&p).0.as_deref() == Some(mod_id) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn download_version_file(
+    client: &Client,
+    kind: ContentKind,
+    project: &str,
+    ver: &ProjectVersion,
+    mc_version: &str,
+    target: &Path,
+    status: &Arc<Mutex<String>>,
+) -> Result<PathBuf, String> {
+    let file = ver
+        .files
+        .iter()
+        .find(|f| f.primary.unwrap_or(false))
+        .or_else(|| ver.files.first())
+        .ok_or_else(|| format!("'{}' không có file tải về", project))?;
+
+    let dest = target.join(&file.filename);
+    if !dest.exists() {
+        let cache_file = if kind == ContentKind::Mod {
+            shared_mod_cache_dir(target, mc_version).map(|d| d.join(&file.filename))
+        } else {
+            None
+        };
+        if let Some(ref cf) = cache_file {
+            if cf.exists() {
+                let _ = fs::copy(cf, &dest);
+            }
+        }
+        if !dest.exists() {
+            set_status(status, &format!("Đang tải {}...", file.filename));
+            let sha1 = file.hashes.as_ref().and_then(|h| h.sha1.as_deref());
+            download_file_verified(client, &file.url, &dest, sha1)?;
+            if let Some(ref cf) = cache_file {
+                if let Some(parent) = cf.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(&dest, cf);
+            }
+        }
+    }
+    Ok(dest)
+}
+
+fn install_exact_version(
+    client: &Client,
+    kind: ContentKind,
+    project: &str,
+    version_id: &str,
+    mc_version: &str,
+    loader_slug: &str,
+    target: &Path,
+    status: &Arc<Mutex<String>>,
+    visited: &mut HashSet<String>,
+) -> Result<String, String> {
+    let ver = fetch_version_by_id(client, version_id)?;
+    if kind == ContentKind::Mod {
+        for dep in &ver.dependencies {
+            if dep.dependency_type == "required" {
+                if let Some(id) = &dep.project_id {
+                    if let Some(vid) = &dep.version_id {
+                        if visited.insert(format!("{}:{}", id, vid)) {
+                            let _ = install_exact_version(client, kind, id, vid, mc_version, loader_slug, target, status, visited);
+                        }
+                    } else {
+                        let _ = install_recursive(client, kind, id, mc_version, loader_slug, target, status, visited);
+                    }
+                }
+            }
+        }
+    }
+    let dest = download_version_file(client, kind, project, &ver, mc_version, target, status)?;
+    if kind == ContentKind::Mod {
+        if let (Some(mod_id), _) = jar_fabric_id_and_java(&dest) {
+            remove_other_jars_with_mod_id(target, &dest, &mod_id);
+        }
+    }
+    Ok(dest.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
+}
+
 fn install_recursive(
     client: &Client,
     kind: ContentKind,
@@ -508,52 +690,57 @@ fn install_recursive(
         // Many shader packs work on every version even if not tagged
         versions = fetch_versions(client, project, Some(&loaders), None)?;
     }
-    let Some(ver) = versions.first() else {
+
+    let ordered = order_versions_by_stability(&versions);
+    if ordered.is_empty() {
         return Err(format!("'{}' chưa có bản cho Minecraft {}", project, mc_version));
+    }
+
+    let rec_java = crate::java::recommended_java_major(mc_version, None);
+    let max_tries = if kind == ContentKind::Mod { ordered.len().min(6) } else { 1 };
+    let mut chosen_dest: Option<PathBuf> = None;
+    let mut chosen_ver: Option<&ProjectVersion> = None;
+
+    for ver in ordered.into_iter().take(max_tries) {
+        let dest = download_version_file(client, kind, project, ver, mc_version, target, status)?;
+        if kind == ContentKind::Mod {
+            if let Some(req_java) = jar_required_java_major(&dest) {
+                if req_java > rec_java {
+                    // Skip builds requiring a newer Java (e.g. c2me 0.4.0-alpha requiring Java 25 on MC 1.21.1)
+                    let _ = fs::remove_file(&dest);
+                    continue;
+                }
+            }
+        }
+        chosen_dest = Some(dest);
+        chosen_ver = Some(ver);
+        break;
+    }
+
+    let (Some(dest), Some(ver)) = (chosen_dest, chosen_ver) else {
+        return Err(format!(
+            "'{}' chỉ có bản yêu cầu Java mới hơn Java {} cho Minecraft {}",
+            project, rec_java, mc_version
+        ));
     };
 
     if kind == ContentKind::Mod {
         for dep in &ver.dependencies {
             if dep.dependency_type == "required" {
                 if let Some(id) = &dep.project_id {
-                    let _ = install_recursive(client, kind, id, mc_version, loader_slug, target, status, visited);
+                    if let Some(vid) = &dep.version_id {
+                        if visited.insert(format!("{}:{}", id, vid)) {
+                            let _ = install_exact_version(client, kind, id, vid, mc_version, loader_slug, target, status, visited);
+                        }
+                    } else {
+                        let _ = install_recursive(client, kind, id, mc_version, loader_slug, target, status, visited);
+                    }
                 }
             }
         }
     }
 
-    let file = ver
-        .files
-        .iter()
-        .find(|f| f.primary.unwrap_or(false))
-        .or_else(|| ver.files.first())
-        .ok_or_else(|| format!("'{}' không có file tải về", project))?;
-
-    let dest = target.join(&file.filename);
-    if !dest.exists() {
-        let cache_file = if kind == ContentKind::Mod {
-            shared_mod_cache_dir(target, mc_version).map(|d| d.join(&file.filename))
-        } else {
-            None
-        };
-        if let Some(ref cf) = cache_file {
-            if cf.exists() {
-                let _ = fs::copy(cf, &dest);
-            }
-        }
-        if !dest.exists() {
-            set_status(status, &format!("Đang tải {}...", file.filename));
-            let sha1 = file.hashes.as_ref().and_then(|h| h.sha1.as_deref());
-            download_file_verified(client, &file.url, &dest, sha1)?;
-            if let Some(ref cf) = cache_file {
-                if let Some(parent) = cf.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::copy(&dest, cf);
-            }
-        }
-    }
-    Ok(file.filename.clone())
+    Ok(dest.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
 }
 
 /// Installs a list of mods; returns (installed, failed) names
@@ -584,12 +771,28 @@ pub fn install_mod_list(
     let done = AtomicUsize::new(0);
     set_status(status, &format!("⚡ Đang tải song song {} mod tối ưu...", total));
 
+    let mut pre_results: Vec<(String, bool, bool)> = Vec::new();
+    let mut parallel_targets: Vec<(usize, (&str, &str))> = Vec::new();
+    for (idx, item) in all_targets.iter().copied().enumerate() {
+        if matches!(item.0, "fabric-api" | "sodium") {
+            let is_optional_legacy = idx >= slugs.len();
+            let res = install_project(client, ContentKind::Mod, item.0, mc_version, game_dir, status);
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            set_status(
+                status,
+                &format!("⚡ Đang cài mod tối ưu ({}/{}): {}...", finished, total, item.1),
+            );
+            pre_results.push((item.1.to_string(), res.is_ok(), is_optional_legacy));
+        } else {
+            parallel_targets.push((idx, item));
+        }
+    }
+
     let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().ok();
     let run = || -> Vec<(String, bool, bool)> {
-        all_targets
+        parallel_targets
             .par_iter()
-            .enumerate()
-            .map(|(idx, (slug, label))| {
+            .map(|&(idx, (slug, label))| {
                 let is_optional_legacy = idx >= slugs.len();
                 let res = install_project(client, ContentKind::Mod, slug, mc_version, game_dir, status);
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -602,10 +805,12 @@ pub fn install_mod_list(
             .collect()
     };
 
-    let results = match &pool {
+    let mut results = pre_results;
+    let par_results = match &pool {
         Some(p) => p.install(run),
         None => run(),
     };
+    results.extend(par_results);
 
     let mut ok = Vec::new();
     let mut failed = Vec::new();
