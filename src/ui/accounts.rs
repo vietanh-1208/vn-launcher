@@ -113,32 +113,11 @@ impl crate::App {
 
         card(ui, |ui| {
             title(ui, "Đăng nhập Microsoft (tài khoản Premium)");
-            hint(ui, "Dùng luồng đăng nhập chính thức của Microsoft. Launcher không bao giờ thấy mật khẩu của bạn.");
-            ui.add_space(8.0);
-
-            if self.config.ms_client_id.trim().is_empty() {
-                notice(
-                    ui,
-                    "Microsoft yêu cầu mỗi launcher có một \"Azure Client ID\" riêng và được Mojang duyệt. Cách làm:\n\
-                     1. Vào portal.azure.com → App registrations → New registration (chọn \"Personal Microsoft accounts\").\n\
-                     2. Mục Authentication → bật \"Allow public client flows\".\n\
-                     3. Gửi Client ID cho Mojang duyệt tại aka.ms/mce-reviewappid (có thể mất vài tuần).\n\
-                     4. Dán Client ID vào ô bên dưới.",
-                );
-                ui.add_space(8.0);
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Azure Client ID").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.client_id_input).desired_width(320.0).hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"));
-                if ui.add(btn_soft("Lưu")).clicked() {
-                    self.config.ms_client_id = self.client_id_input.trim().to_string();
-                    self.save();
-                }
-            });
+            hint(ui, "Dùng trang đăng nhập Microsoft chính chủ. Vào được Hypixel và mọi server bản quyền.");
             ui.add_space(10.0);
 
             let state = self.login_state.lock().map(|s| s.clone()).unwrap_or(LoginState::Idle);
-            let can_login = !self.config.ms_client_id.trim().is_empty() && matches!(state, LoginState::Idle | LoginState::Error(_) | LoginState::Done(_));
+            let can_login = matches!(state, LoginState::Idle | LoginState::WaitingLivePaste | LoginState::Error(_) | LoginState::Done(_));
             if ui.add_enabled(can_login, btn_primary("Đăng nhập bằng Microsoft")).clicked() {
                 self.start_microsoft_login();
             }
@@ -148,7 +127,35 @@ impl crate::App {
                 LoginState::Requesting => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        hint(ui, "Đang kết nối Microsoft...");
+                        hint(ui, "Đang kết nối Microsoft & Xbox Live...");
+                    });
+                }
+                LoginState::WaitingLivePaste => {
+                    egui::Frame::none().fill(GREEN_MIST).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("1. Đăng nhập tài khoản & mật khẩu Microsoft trên trình duyệt vừa mở.").color(TEXT));
+                        ui.label(RichText::new("2. Sau khi xong (màn hình trắng hoặc dừng ở login.live.com/oauth20_desktop.srf?code=...), hãy copy toàn bộ đường link trên thanh địa chỉ dán vào ô dưới:").color(TEXT));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.ms_live_input)
+                                    .desired_width(360.0)
+                                    .hint_text("https://login.live.com/oauth20_desktop.srf?code=..."),
+                            );
+                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui.add_enabled(!self.ms_live_input.trim().is_empty(), btn_primary("Xác nhận"))).clicked() || enter {
+                                self.complete_live_login();
+                            }
+                            if ui.add(btn_soft("Mở lại trang")).clicked() {
+                                open_url_in_browser(&auth::live_authorize_url());
+                            }
+                            if ui.add(btn_soft("Hủy")).clicked() {
+                                if let Ok(mut s) = self.login_state.lock() {
+                                    *s = LoginState::Idle;
+                                }
+                                self.ms_live_input.clear();
+                            }
+                        });
                     });
                 }
                 LoginState::ShowCode { user_code, uri } => {
@@ -177,6 +184,20 @@ impl crate::App {
                     ui.label(RichText::new(format!("Đăng nhập thành công: {}", name)).strong().color(GREEN_DARK));
                 }
             }
+
+            ui.add_space(10.0);
+            ui.collapsing("Tùy chọn nâng cao (Azure Client ID riêng)", |ui| {
+                hint(ui, "Để trống để dùng đăng nhập Microsoft mặc định. Chỉ điền nếu bạn có Azure Client ID đã được Mojang duyệt.");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Azure Client ID").color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.client_id_input).desired_width(320.0).hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"));
+                    if ui.add(btn_soft("Lưu")).clicked() {
+                        self.config.ms_client_id = self.client_id_input.trim().to_string();
+                        self.save();
+                    }
+                });
+            });
         });
     }
 

@@ -91,9 +91,11 @@ impl Default for NewsInfo {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) enum LoginState {
     Idle,
     Requesting,
+    WaitingLivePaste,
     ShowCode { user_code: String, uri: String },
     Error(String),
     Done(String),
@@ -135,6 +137,7 @@ pub(crate) struct App {
     pub(crate) login_state: Arc<Mutex<LoginState>>,
     pub(crate) pending_accounts: Arc<Mutex<Vec<Account>>>,
     pub(crate) client_id_input: String,
+    pub(crate) ms_live_input: String,
     pub(crate) update_state: Arc<Mutex<UpdateState>>,
     pub(crate) famous_mods: Arc<Mutex<Vec<FamousMod>>>,
     pub(crate) famous_packs: Arc<Mutex<Vec<FamousMod>>>,
@@ -282,6 +285,7 @@ impl App {
             login_state: Arc::new(Mutex::new(LoginState::Idle)),
             pending_accounts: Arc::new(Mutex::new(Vec::new())),
             client_id_input,
+            ms_live_input: String::new(),
             update_state,
             famous_mods,
             famous_packs,
@@ -622,7 +626,65 @@ impl App {
     pub(crate) fn start_microsoft_login(&mut self) {
         let client_id = self.config.ms_client_id.trim().to_string();
         if client_id.is_empty() {
-            return;
+            #[cfg(windows)]
+            {
+                let state = Arc::clone(&self.login_state);
+                let pending = Arc::clone(&self.pending_accounts);
+                if let Ok(mut s) = state.lock() {
+                    *s = LoginState::Requesting;
+                }
+                thread::spawn(move || {
+                    let set = |st: LoginState| {
+                        if let Ok(mut s) = state.lock() {
+                            *s = st;
+                        }
+                    };
+                    let exe = match std::env::current_exe() {
+                        Ok(p) => p,
+                        Err(e) => return set(LoginState::Error(format!("Không tìm thấy file chạy: {}", e))),
+                    };
+                    let out = match std::process::Command::new(exe).arg("--ms-login").output() {
+                        Ok(o) => o,
+                        Err(e) => return set(LoginState::Error(format!("Không mở được cửa sổ đăng nhập: {}", e))),
+                    };
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let redirect_url = stdout
+                        .lines()
+                        .find_map(|l| l.strip_prefix("VN_MS_LOGIN_URL:"))
+                        .map(|s| s.trim().to_string());
+                    let Some(url) = redirect_url else {
+                        return set(LoginState::Idle);
+                    };
+                    let client = match mojang::build_http_client(30) {
+                        Ok(c) => c,
+                        Err(e) => return set(LoginState::Error(e)),
+                    };
+                    let (access_token, refresh_token) = match auth::exchange_live_code(&client, &url) {
+                        Ok(t) => t,
+                        Err(e) => return set(LoginState::Error(e)),
+                    };
+                    match auth::minecraft_login_live(&client, &access_token, &refresh_token) {
+                        Ok(acc) => {
+                            let name = acc.username.clone();
+                            if let Ok(mut p) = pending.lock() {
+                                p.push(acc);
+                            }
+                            set(LoginState::Done(name));
+                        }
+                        Err(e) => set(LoginState::Error(e)),
+                    }
+                });
+                return;
+            }
+            #[cfg(not(windows))]
+            {
+                self.ms_live_input.clear();
+                open_url_in_browser(&auth::live_authorize_url());
+                if let Ok(mut s) = self.login_state.lock() {
+                    *s = LoginState::WaitingLivePaste;
+                }
+                return;
+            }
         }
         let state = Arc::clone(&self.login_state);
         let pending = Arc::clone(&self.pending_accounts);
@@ -671,6 +733,40 @@ impl App {
             }
         });
     }
+
+    pub(crate) fn complete_live_login(&mut self) {
+        let input = self.ms_live_input.trim().to_string();
+        let state = Arc::clone(&self.login_state);
+        let pending = Arc::clone(&self.pending_accounts);
+        if let Ok(mut s) = state.lock() {
+            *s = LoginState::Requesting;
+        }
+        thread::spawn(move || {
+            let set = |st: LoginState| {
+                if let Ok(mut s) = state.lock() {
+                    *s = st;
+                }
+            };
+            let client = match mojang::build_http_client(30) {
+                Ok(c) => c,
+                Err(e) => return set(LoginState::Error(e)),
+            };
+            let (access_token, refresh_token) = match auth::exchange_live_code(&client, &input) {
+                Ok(t) => t,
+                Err(e) => return set(LoginState::Error(e)),
+            };
+            match auth::minecraft_login_live(&client, &access_token, &refresh_token) {
+                Ok(acc) => {
+                    let name = acc.username.clone();
+                    if let Ok(mut p) = pending.lock() {
+                        p.push(acc);
+                    }
+                    set(LoginState::Done(name));
+                }
+                Err(e) => set(LoginState::Error(e)),
+            }
+        });
+    }
 }
 
 // =====================================================================
@@ -694,6 +790,25 @@ impl eframe::App for App {
             }
             let _ = self.accounts.save();
         }
+
+        // Track window size & position when not minimized
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if !vp.minimized.unwrap_or(false) {
+                if let Some(rect) = vp.inner_rect {
+                    if rect.width() >= 400.0 && rect.height() >= 300.0 {
+                        self.config.window_width = Some(rect.width());
+                        self.config.window_height = Some(rect.height());
+                    }
+                }
+                if let Some(outer) = vp.outer_rect {
+                    if outer.min.x > -4000.0 && outer.min.y > -4000.0 {
+                        self.config.window_x = Some(outer.min.x);
+                        self.config.window_y = Some(outer.min.y);
+                    }
+                }
+            }
+        });
 
         // Drag & drop files into the current content folder
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -752,6 +867,10 @@ impl eframe::App for App {
 
         self.create_dialog(ctx);
         self.delete_dialog(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        App::save(self);
     }
 }
 
@@ -1400,6 +1519,60 @@ pub(crate) fn fmt_count(n: u64) -> String {
 // Theme, fonts, icon
 // =====================================================================
 
+#[cfg(windows)]
+fn run_ms_login_window() {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::window::WindowBuilder;
+    use wry::WebViewBuilder;
+
+    let event_loop = EventLoopBuilder::<String>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let window = match WindowBuilder::new()
+        .with_title("Đăng nhập Microsoft - VN Launcher")
+        .with_inner_size(LogicalSize::new(500.0, 680.0))
+        .build(&event_loop)
+    {
+        Ok(w) => w,
+        Err(_) => std::process::exit(1),
+    };
+
+    let _webview = match WebViewBuilder::new()
+        .with_url(auth::live_authorize_url())
+        .with_navigation_handler(move |url| {
+            if url.starts_with("https://login.live.com/oauth20_desktop.srf")
+                && (url.contains("code=") || url.contains("error="))
+            {
+                let _ = proxy.send_event(url);
+                return false;
+            }
+            true
+        })
+        .build(&window)
+    {
+        Ok(wv) => wv,
+        Err(_) => std::process::exit(1),
+    };
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(url) => {
+                println!("VN_MS_LOGIN_URL:{}", url);
+                std::process::exit(0);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                std::process::exit(1);
+            }
+            _ => {}
+        }
+    });
+}
+
 /// High-contrast 64x64 "VN" Emerald-Block icon for the window & taskbar
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -1407,13 +1580,28 @@ fn main() -> eframe::Result<()> {
         uninstall_windows_app();
         return Ok(());
     }
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--ms-login") {
+        run_ms_login_window();
+        return Ok(());
+    }
+
+    let saved_cfg = LauncherConfig::load();
+    let init_w = saved_cfg.window_width.unwrap_or(1120.0).max(960.0);
+    let init_h = saved_cfg.window_height.unwrap_or(720.0).max(600.0);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("VN Launcher")
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([960.0, 600.0])
+        .with_icon(Arc::new(make_icon()));
+    if let (Some(wx), Some(wy)) = (saved_cfg.window_x, saved_cfg.window_y) {
+        if wx > -4000.0 && wy > -4000.0 && wx < 10000.0 && wy < 10000.0 {
+            viewport = viewport.with_position([wx, wy]);
+        }
+    }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("VN Launcher")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_icon(Arc::new(make_icon())),
+        viewport,
         ..Default::default()
     };
     eframe::run_native("VN Launcher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

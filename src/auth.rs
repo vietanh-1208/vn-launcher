@@ -17,6 +17,12 @@ const MS_DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oa
 const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const MS_SCOPE: &str = "XboxLive.signin offline_access";
 
+pub const LIVE_CLIENT_ID: &str = "00000000402b5328";
+const LIVE_AUTHORIZE_URL: &str = "https://login.live.com/oauth20_authorize.srf";
+const LIVE_TOKEN_URL: &str = "https://login.live.com/oauth20_token.srf";
+const LIVE_REDIRECT_URI: &str = "https://login.live.com/oauth20_desktop.srf";
+const LIVE_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountKind {
     Offline,
@@ -37,6 +43,8 @@ pub struct Account {
     pub expires_at: u64,
     #[serde(default)]
     pub offline_skin: String,
+    #[serde(default)]
+    pub auth_provider: String,
 }
 
 impl Account {
@@ -50,6 +58,7 @@ impl Account {
             access_token: String::new(),
             expires_at: 0,
             offline_skin: String::new(),
+            auth_provider: String::new(),
         }
     }
 
@@ -227,8 +236,139 @@ fn refresh_ms_token(client: &Client, client_id: &str, refresh_token: &str) -> Re
     ))
 }
 
+pub fn live_authorize_url() -> String {
+    format!(
+        "{}?client_id={}&response_type=code&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf&scope=service%3A%3Auser.auth.xboxlive.com%3A%3AMBI_SSL&prompt=select_account",
+        LIVE_AUTHORIZE_URL, LIVE_CLIENT_ID
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn extract_live_code(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Hãy dán đường link hoặc mã xác thực từ trình duyệt vào ô trên.".into());
+    }
+    if let Some(q_idx) = trimmed.find('?') {
+        let query = &trimmed[q_idx + 1..];
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "code" && !v.is_empty() {
+                    return Ok(percent_decode(v));
+                }
+            }
+        }
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "error_description" || k == "error" {
+                    return Err(format!("Microsoft từ chối đăng nhập: {}", percent_decode(v)));
+                }
+            }
+        }
+        return Err("Link bạn dán không chứa mã `code=`. Hãy copy toàn bộ link sau khi đăng nhập xong.".into());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err("Link chưa có mã `code=`. Hãy hoàn tất đăng nhập Microsoft trên trình duyệt trước.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn exchange_live_code(client: &Client, input: &str) -> Result<(String, String), String> {
+    let code = extract_live_code(input)?;
+    let resp = client
+        .post(LIVE_TOKEN_URL)
+        .form(&[
+            ("client_id", LIVE_CLIENT_ID),
+            ("code", code.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", LIVE_REDIRECT_URI),
+            ("scope", LIVE_SCOPE),
+        ])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .map_err(|e| format!("Không kết nối được Microsoft: {}", e))?;
+    let v: Value = resp.json().map_err(|e| e.to_string())?;
+    if let Some(err) = v.get("error_description").and_then(|e| e.as_str()) {
+        return Err(format!("Đăng nhập Microsoft thất bại: {}", err));
+    }
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        return Err(format!("Đăng nhập Microsoft thất bại: {}", err));
+    }
+    Ok((
+        str_field(&v, "access_token")?,
+        v.get("refresh_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    ))
+}
+
+fn refresh_live_token(client: &Client, refresh_token: &str) -> Result<(String, String), String> {
+    let resp = client
+        .post(LIVE_TOKEN_URL)
+        .form(&[
+            ("client_id", LIVE_CLIENT_ID),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+            ("redirect_uri", LIVE_REDIRECT_URI),
+            ("scope", LIVE_SCOPE),
+        ])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .map_err(|e| format!("Mất kết nối Microsoft: {}", e))?;
+    let v: Value = resp.json().map_err(|e| e.to_string())?;
+    if v.get("error").is_some() {
+        return Err("Phiên đăng nhập Microsoft đã hết hạn, hãy đăng nhập lại.".into());
+    }
+    Ok((
+        str_field(&v, "access_token")?,
+        v.get("refresh_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or(refresh_token)
+            .to_string(),
+    ))
+}
+
 /// Microsoft token -> Xbox Live -> XSTS -> Minecraft token -> Minecraft profile
 pub fn minecraft_login(client: &Client, ms_access: &str, ms_refresh: &str) -> Result<Account, String> {
+    let rps = format!("d={}", ms_access);
+    minecraft_login_with_rps(client, &rps, ms_refresh, "azure")
+}
+
+pub fn minecraft_login_live(client: &Client, ms_access: &str, ms_refresh: &str) -> Result<Account, String> {
+    minecraft_login_with_rps(client, ms_access, ms_refresh, "live")
+}
+
+fn minecraft_login_with_rps(
+    client: &Client,
+    rps_ticket: &str,
+    ms_refresh: &str,
+    auth_provider: &str,
+) -> Result<Account, String> {
     // 1. Xbox Live
     let xbl: Value = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
@@ -237,7 +377,7 @@ pub fn minecraft_login(client: &Client, ms_access: &str, ms_refresh: &str) -> Re
             "Properties": {
                 "AuthMethod": "RPS",
                 "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("d={}", ms_access)
+                "RpsTicket": rps_ticket
             },
             "RelyingParty": "http://auth.xboxlive.com",
             "TokenType": "JWT"
@@ -316,6 +456,7 @@ pub fn minecraft_login(client: &Client, ms_access: &str, ms_refresh: &str) -> Re
         access_token: mc_token,
         expires_at: now_secs() + expires_in,
         offline_skin: String::new(),
+        auth_provider: auth_provider.to_string(),
     })
 }
 
@@ -326,6 +467,11 @@ pub fn ensure_fresh(client: &Client, client_id: &str, acc: &mut Account) -> Resu
     }
     if acc.expires_at > now_secs() + 600 && !acc.access_token.is_empty() {
         return Ok(false);
+    }
+    if acc.auth_provider == "live" || (acc.auth_provider.is_empty() && client_id.trim().is_empty()) {
+        let (ms_access, ms_refresh) = refresh_live_token(client, &acc.refresh_token)?;
+        *acc = minecraft_login_live(client, &ms_access, &ms_refresh)?;
+        return Ok(true);
     }
     if client_id.trim().is_empty() {
         return Err("Thiếu Azure Client ID để làm mới đăng nhập Microsoft (xem tab Tài khoản).".into());

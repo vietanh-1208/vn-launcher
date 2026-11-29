@@ -181,6 +181,14 @@ pub struct LauncherConfig {
     /// Azure application (client) ID used for Microsoft sign-in
     #[serde(default)]
     pub ms_client_id: String,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
 }
 
 pub const CONFIG_VERSION: u32 = 2;
@@ -202,6 +210,10 @@ impl Default for LauncherConfig {
             minimize_on_play: false,
             show_snapshots: false,
             ms_client_id: String::new(),
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
         }
     }
 }
