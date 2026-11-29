@@ -1133,7 +1133,11 @@ impl App {
                 ui.add_space(6.0);
 
                 let mut pick: Option<String> = None;
-                egui::ScrollArea::vertical().id_salt("inst_list").show(ui, |ui| {
+                let list_max_h = (ui.available_height() - 58.0).max(60.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("inst_list")
+                    .max_height(list_max_h)
+                    .show(ui, |ui| {
                     if self.config.instances.is_empty() {
                         hint(ui, "Chưa có phiên bản nào. Bấm \"+ Thêm\" để tạo.");
                     }
