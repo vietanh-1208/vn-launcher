@@ -182,14 +182,19 @@ pub fn render_performance_card(
             );
         });
 
-        if inst.loader == ModLoader::Fabric && !has_sodium {
+        if !has_sodium {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 hint(
                     ui,
-                    "Muốn FPS cao hơn? Cài gói tăng FPS (Sodium, Lithium, FerriteCore...). Không bắt buộc.",
+                    "Tự lọc & cài bộ mod tối ưu tương thích riêng cho phiên bản Minecraft, loader và Java đang chọn.",
                 );
-                if ui.add_enabled(!busy, btn_soft("Cài gói tăng FPS")).clicked() {
+                let btn_txt = if inst.loader == ModLoader::Vanilla {
+                    "Cài gói tăng FPS (Chọn Loader)"
+                } else {
+                    "Cài gói tăng FPS"
+                };
+                if ui.add_enabled(!busy, btn_soft(btn_txt)).clicked() {
                     actions.install_fps = true;
                 }
             });

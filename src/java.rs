@@ -297,3 +297,109 @@ fn set_status(status_log: &Arc<Mutex<String>>, msg: &str) {
         *guard = msg.to_string();
     }
 }
+
+fn parse_java_major_str(raw: &str) -> Option<u32> {
+    let s = raw.trim().trim_matches('"');
+    let mut parts = s.split(['.', '_', '+', '-']);
+    let first = parts.next()?.parse::<u32>().ok()?;
+    if first == 1 {
+        parts.next()?.parse::<u32>().ok()
+    } else {
+        Some(first)
+    }
+}
+
+/// Detects the actual Java major version of a `java` / `java.exe` binary.
+pub fn detect_java_exe_major(java_exe: &Path) -> Option<u32> {
+    if !java_exe.exists() {
+        return None;
+    }
+    if let Some(release_path) = java_exe.parent().and_then(|p| p.parent()).map(|p| p.join("release")) {
+        if let Ok(txt) = fs::read_to_string(&release_path) {
+            for line in txt.lines() {
+                if let Some(val) = line.strip_prefix("JAVA_VERSION=") {
+                    if let Some(m) = parse_java_major_str(val) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+    let mut cmd = std::process::Command::new(java_exe);
+    cmd.arg("-version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = cmd.output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        for line in combined.lines() {
+            if let Some(idx) = line.find("version \"") {
+                let rest = &line[idx + 9..];
+                if let Some(end) = rest.find('"') {
+                    if let Some(m) = parse_java_major_str(&rest[..end]) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads Mojang's cached version JSON `javaVersion.majorVersion` if already present locally.
+pub fn cached_mc_json_java_major(shared_dir: &Path, mc_version: &str) -> Option<u32> {
+    let p = shared_dir
+        .join("versions")
+        .join(mc_version)
+        .join(format!("{}.json", mc_version));
+    let raw = fs::read_to_string(p).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("javaVersion")
+        .and_then(|j| j.get("majorVersion"))
+        .and_then(|m| m.as_u64())
+        .map(|m| m as u32)
+}
+
+/// Resolves the actual Java major version and human-readable label for a specific instance.
+pub fn resolve_instance_java_info(
+    runtimes_dir: &Path,
+    shared_dir: &Path,
+    mc_version: &str,
+    inst_java_path: &str,
+    global_java_path: &str,
+) -> (u32, String) {
+    let json_major = cached_mc_json_java_major(shared_dir, mc_version);
+    let rec_major = recommended_java_major(mc_version, json_major);
+
+    let custom_inst = inst_java_path.trim();
+    if !custom_inst.is_empty() {
+        let p = Path::new(custom_inst);
+        if p.exists() {
+            if let Some(m) = detect_java_exe_major(p) {
+                return (m, format!("Java {} (Tùy chỉnh phiên bản)", m));
+            }
+            return (rec_major, format!("Java {} (Đường dẫn riêng)", rec_major));
+        }
+    }
+    let custom_global = global_java_path.trim();
+    if !custom_global.is_empty() {
+        let p = Path::new(custom_global);
+        if p.exists() {
+            if let Some(m) = detect_java_exe_major(p) {
+                return (m, format!("Java {} (Tùy chỉnh chung)", m));
+            }
+            return (rec_major, format!("Java {} (Đường dẫn chung)", rec_major));
+        }
+    }
+    if let Some(exe) = find_installed_java(runtimes_dir, rec_major) {
+        let m = detect_java_exe_major(&exe).unwrap_or(rec_major);
+        return (m, format!("Java {} (Runtime đã cài)", m));
+    }
+    (rec_major, format!("Java {} (Chuẩn cho MC {})", rec_major, mc_version))
+}

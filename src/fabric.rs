@@ -136,6 +136,43 @@ pub fn ensure_fabric_loader(
     })
 }
 
+pub fn resolve_fabric_loader_version(
+    client: &Client,
+    shared_dir: &Path,
+    mc_version: &str,
+    requested_loader: Option<&str>,
+    status_log: &Arc<Mutex<String>>,
+) -> Result<String, String> {
+    if let Some(v) = requested_loader {
+        if !v.trim().is_empty() {
+            return Ok(v.trim().to_string());
+        }
+    }
+    if let Ok(ver) = fetch_latest_fabric_loader(client, mc_version, status_log) {
+        return Ok(ver);
+    }
+    let fabric_root = shared_dir.join("fabric");
+    let prefix = format!("{}-", mc_version);
+    if let Ok(entries) = fs::read_dir(&fabric_root) {
+        let mut candidates: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix) && e.path().join("fabric-profile.json").exists() {
+                    Some(name[prefix.len()..].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort();
+        if let Some(last) = candidates.pop() {
+            return Ok(last);
+        }
+    }
+    Err(format!("Không xác định được phiên bản Fabric Loader cho MC {}", mc_version))
+}
+
 fn fetch_latest_fabric_loader(
     client: &Client,
     mc_version: &str,

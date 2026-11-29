@@ -212,32 +212,38 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ProjectVersion {
+pub(crate) struct ProjectVersion {
     #[serde(default)]
-    version_type: Option<String>,
-    files: Vec<VersionFile>,
+    pub(crate) version_number: Option<String>,
     #[serde(default)]
-    dependencies: Vec<Dependency>,
+    pub(crate) version_type: Option<String>,
+    #[serde(default)]
+    pub(crate) game_versions: Vec<String>,
+    #[serde(default)]
+    pub(crate) loaders: Vec<String>,
+    pub(crate) files: Vec<VersionFile>,
+    #[serde(default)]
+    pub(crate) dependencies: Vec<Dependency>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct VersionFile {
-    url: String,
-    filename: String,
-    primary: Option<bool>,
-    hashes: Option<Hashes>,
+pub(crate) struct VersionFile {
+    pub(crate) url: String,
+    pub(crate) filename: String,
+    pub(crate) primary: Option<bool>,
+    pub(crate) hashes: Option<Hashes>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Hashes {
-    sha1: Option<String>,
+pub(crate) struct Hashes {
+    pub(crate) sha1: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Dependency {
-    project_id: Option<String>,
-    version_id: Option<String>,
-    dependency_type: String,
+pub(crate) struct Dependency {
+    pub(crate) project_id: Option<String>,
+    pub(crate) version_id: Option<String>,
+    pub(crate) dependency_type: String,
 }
 
 #[derive(Debug, Clone)]
@@ -380,7 +386,7 @@ pub fn search(client: &Client, kind: ContentKind, query: &str, mc_version: &str,
         .map_err(|e| format!("Lỗi đọc kết quả Modrinth: {}", e))
 }
 
-fn fetch_versions(
+pub(crate) fn fetch_versions(
     client: &Client,
     project: &str,
     loaders: Option<&str>,
@@ -432,7 +438,11 @@ pub fn install_project_for_loader(
     fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     let mut visited = HashSet::new();
     let l = if loader_slug.is_empty() || loader_slug == "vanilla" { "fabric" } else { loader_slug };
-    install_recursive(client, kind, project, mc_version, l, &target, status, &mut visited)
+    let res = install_recursive(client, kind, project, mc_version, l, &target, status, &mut visited)?;
+    if kind == ContentKind::Mod && l == "fabric" && project != "sodium" {
+        reconcile_sodium_version(client, mc_version, l, &target, status);
+    }
+    Ok(res)
 }
 
 fn compatible_mc_fallbacks(mc_version: &str) -> Vec<&'static str> {
@@ -450,13 +460,13 @@ fn compatible_mc_fallbacks(mc_version: &str) -> Vec<&'static str> {
     }
 }
 
-fn shared_mod_cache_dir(target_mods_dir: &Path, mc_version: &str) -> Option<PathBuf> {
+fn shared_mod_cache_dir(target_mods_dir: &Path, loader_slug: &str, mc_version: &str) -> Option<PathBuf> {
     // target_mods_dir is `<data_dir>/instances/<id>/.minecraft/mods`
     let data_dir = target_mods_dir.parent()?.parent()?.parent()?.parent()?;
-    Some(data_dir.join("shared").join("mod_cache").join(mc_version))
+    Some(data_dir.join("shared").join("mod_cache").join(loader_slug).join(mc_version))
 }
 
-fn fetch_version_by_id(client: &Client, version_id: &str) -> Result<ProjectVersion, String> {
+pub(crate) fn fetch_version_by_id(client: &Client, version_id: &str) -> Result<ProjectVersion, String> {
     let resp = client
         .get(format!("{}/version/{}", API, version_id))
         .header("User-Agent", UA)
@@ -470,7 +480,7 @@ fn fetch_version_by_id(client: &Client, version_id: &str) -> Result<ProjectVersi
 }
 
 /// Orders Modrinth versions by stability (`release` -> `beta` -> `alpha`), preserving newest-first within each tier.
-fn order_versions_by_stability(versions: &[ProjectVersion]) -> Vec<&ProjectVersion> {
+pub(crate) fn order_versions_by_stability(versions: &[ProjectVersion]) -> Vec<&ProjectVersion> {
     let mut releases = Vec::new();
     let mut betas = Vec::new();
     let mut others = Vec::new();
@@ -486,7 +496,7 @@ fn order_versions_by_stability(versions: &[ProjectVersion]) -> Vec<&ProjectVersi
     releases
 }
 
-fn parse_java_major_constraint(raw: &str) -> Option<u32> {
+pub(crate) fn parse_java_major_constraint(raw: &str) -> Option<u32> {
     let s = raw.trim();
     if let Some(rest) = s.strip_prefix(">=") {
         rest.trim().split('.').next()?.parse::<u32>().ok()
@@ -561,6 +571,7 @@ fn download_version_file(
     kind: ContentKind,
     project: &str,
     ver: &ProjectVersion,
+    loader_slug: &str,
     mc_version: &str,
     target: &Path,
     status: &Arc<Mutex<String>>,
@@ -575,7 +586,7 @@ fn download_version_file(
     let dest = target.join(&file.filename);
     if !dest.exists() {
         let cache_file = if kind == ContentKind::Mod {
-            shared_mod_cache_dir(target, mc_version).map(|d| d.join(&file.filename))
+            shared_mod_cache_dir(target, loader_slug, mc_version).map(|d| d.join(&file.filename))
         } else {
             None
         };
@@ -626,7 +637,7 @@ fn install_exact_version(
             }
         }
     }
-    let dest = download_version_file(client, kind, project, &ver, mc_version, target, status)?;
+    let dest = download_version_file(client, kind, project, &ver, loader_slug, mc_version, target, status)?;
     if kind == ContentKind::Mod {
         if let (Some(mod_id), _) = jar_fabric_id_and_java(&dest) {
             remove_other_jars_with_mod_id(target, &dest, &mod_id);
@@ -699,7 +710,7 @@ fn install_recursive(
     let mut chosen_ver: Option<&ProjectVersion> = None;
 
     for ver in ordered.into_iter().take(max_tries) {
-        let dest = download_version_file(client, kind, project, ver, mc_version, target, status)?;
+        let dest = download_version_file(client, kind, project, ver, loader_slug, mc_version, target, status)?;
         if kind == ContentKind::Mod {
             if let Some(req_java) = jar_required_java_major(&dest) {
                 if req_java > rec_java {
@@ -722,6 +733,9 @@ fn install_recursive(
     };
 
     if kind == ContentKind::Mod {
+        if let (Some(mod_id), _) = jar_fabric_id_and_java(&dest) {
+            remove_other_jars_with_mod_id(target, &dest, &mod_id);
+        }
         for dep in &ver.dependencies {
             if dep.dependency_type == "required" {
                 if let Some(id) = &dep.project_id {
@@ -740,85 +754,201 @@ fn install_recursive(
     Ok(dest.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
 }
 
-/// Installs a list of mods; returns (installed, failed) names
-pub fn install_mod_list(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimpleSemver {
+    nums: [u32; 3],
+    pre: Option<String>,
+}
+
+fn parse_simple_semver(raw: &str) -> Option<SimpleSemver> {
+    let base = raw.trim().split('+').next()?.trim();
+    let (core, pre) = match base.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (base, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    Some(SimpleSemver {
+        nums: [major, minor, patch],
+        pre,
+    })
+}
+
+fn cmp_prerelease(pa: &str, pb: &str) -> std::cmp::Ordering {
+    let mut ia = pa.split('.');
+    let mut ib = pb.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u32>(), sb.parse::<u32>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn cmp_semver(a: &SimpleSemver, b: &SimpleSemver) -> std::cmp::Ordering {
+    match a.nums.cmp(&b.nums) {
+        std::cmp::Ordering::Equal => match (&a.pre, &b.pre) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater, // release > pre-release
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(pa), Some(pb)) => cmp_prerelease(pa, pb),
+        },
+        ord => ord,
+    }
+}
+
+pub(crate) fn satisfies_single_constraint(ver: &str, raw_constraint: &str) -> bool {
+    let c = raw_constraint.trim();
+    if c.is_empty() || c == "*" {
+        return true;
+    }
+    if let Some(rest) = c.strip_prefix(">=") {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return cmp_semver(&va, &vb) != std::cmp::Ordering::Less;
+        }
+    } else if let Some(rest) = c.strip_prefix("<=") {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return cmp_semver(&va, &vb) != std::cmp::Ordering::Greater;
+        }
+    } else if let Some(rest) = c.strip_prefix('>') {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return cmp_semver(&va, &vb) == std::cmp::Ordering::Greater;
+        }
+    } else if let Some(rest) = c.strip_prefix('<') {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return cmp_semver(&va, &vb) == std::cmp::Ordering::Less;
+        }
+    } else if let Some(rest) = c.strip_prefix('^') {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return va.nums[0] == vb.nums[0] && cmp_semver(&va, &vb) != std::cmp::Ordering::Less;
+        }
+    } else if let Some(rest) = c.strip_prefix('~') {
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(rest)) {
+            return va.nums[0] == vb.nums[0]
+                && va.nums[1] == vb.nums[1]
+                && cmp_semver(&va, &vb) != std::cmp::Ordering::Less;
+        }
+    } else {
+        let target = c.strip_prefix('=').unwrap_or(c).trim();
+        if let Some(prefix) = target.strip_suffix(".x").or_else(|| target.strip_suffix(".*")) {
+            return ver == prefix || ver.starts_with(&format!("{}.", prefix));
+        }
+        if ver.trim() == target {
+            return true;
+        }
+        if let (Some(va), Some(vb)) = (parse_simple_semver(ver), parse_simple_semver(target)) {
+            return va == vb;
+        }
+    }
+    false
+}
+
+pub(crate) fn satisfies_all_constraints(ver: &str, depends: &[String], breaks: &[String]) -> bool {
+    let deps_ok = depends.is_empty()
+        || depends.iter().any(|c| {
+            c.split(' ')
+                .filter(|s| !s.trim().is_empty())
+                .all(|part| satisfies_single_constraint(ver, part))
+        });
+    let breaks_hit = breaks.iter().any(|c| {
+        c.split(' ')
+            .filter(|s| !s.trim().is_empty())
+            .all(|part| satisfies_single_constraint(ver, part))
+    });
+    deps_ok && !breaks_hit
+}
+
+fn extract_sodium_constraints(val: &serde_json::Value, section: &str, out: &mut Vec<String>) {
+    let Some(entry) = val.get(section).and_then(|s| s.get("sodium")) else {
+        return;
+    };
+    if let Some(s) = entry.as_str() {
+        out.push(s.to_string());
+    } else if let Some(arr) = entry.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+}
+
+/// Ensures the installed `sodium` jar satisfies `depends.sodium` and `breaks.sodium` of all other mods in `mods_dir`.
+fn reconcile_sodium_version(
     client: &Client,
-    slugs: &[(&str, &str)],
     mc_version: &str,
-    game_dir: &Path,
+    loader_slug: &str,
+    mods_dir: &Path,
     status: &Arc<Mutex<String>>,
-) -> (Vec<String>, Vec<String>) {
-    use rayon::prelude::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+) {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return;
+    };
+    let mut current_sodium_ver: Option<String> = None;
+    let mut depends: Vec<String> = Vec::new();
+    let mut breaks: Vec<String> = Vec::new();
 
-    let mut all_targets: Vec<(&str, &str)> = slugs.to_vec();
-    // For older Minecraft versions (1.16..1.20.4), automatically pull Indium/LazyDFU/Starlight if available
-    let is_legacy = mc_version.starts_with("1.16")
-        || mc_version.starts_with("1.17")
-        || mc_version.starts_with("1.18")
-        || mc_version.starts_with("1.19")
-        || mc_version.starts_with("1.20.1")
-        || mc_version.starts_with("1.20.2")
-        || mc_version.starts_with("1.20.4");
-    if is_legacy {
-        all_targets.extend_from_slice(LEGACY_EXTRA_MODS);
-    }
-
-    let total = all_targets.len();
-    let done = AtomicUsize::new(0);
-    set_status(status, &format!("⚡ Đang tải song song {} mod tối ưu...", total));
-
-    let mut pre_results: Vec<(String, bool, bool)> = Vec::new();
-    let mut parallel_targets: Vec<(usize, (&str, &str))> = Vec::new();
-    for (idx, item) in all_targets.iter().copied().enumerate() {
-        if matches!(item.0, "fabric-api" | "sodium") {
-            let is_optional_legacy = idx >= slugs.len();
-            let res = install_project(client, ContentKind::Mod, item.0, mc_version, game_dir, status);
-            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-            set_status(
-                status,
-                &format!("⚡ Đang cài mod tối ưu ({}/{}): {}...", finished, total, item.1),
-            );
-            pre_results.push((item.1.to_string(), res.is_ok(), is_optional_legacy));
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("jar")).unwrap_or(false) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&p) else { continue };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else { continue };
+        let Ok(mut fmj) = archive.by_name("fabric.mod.json") else { continue };
+        let mut buf = String::new();
+        if fmj.read_to_string(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&buf) else { continue };
+        if val.get("id").and_then(|v| v.as_str()) == Some("sodium") {
+            current_sodium_ver = val.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
         } else {
-            parallel_targets.push((idx, item));
+            extract_sodium_constraints(&val, "depends", &mut depends);
+            extract_sodium_constraints(&val, "breaks", &mut breaks);
         }
     }
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().ok();
-    let run = || -> Vec<(String, bool, bool)> {
-        parallel_targets
-            .par_iter()
-            .map(|&(idx, (slug, label))| {
-                let is_optional_legacy = idx >= slugs.len();
-                let res = install_project(client, ContentKind::Mod, slug, mc_version, game_dir, status);
-                let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                set_status(
-                    status,
-                    &format!("⚡ Đang cài mod tối ưu ({}/{}): {}...", finished, total, label),
-                );
-                (label.to_string(), res.is_ok(), is_optional_legacy)
-            })
-            .collect()
-    };
-
-    let mut results = pre_results;
-    let par_results = match &pool {
-        Some(p) => p.install(run),
-        None => run(),
-    };
-    results.extend(par_results);
-
-    let mut ok = Vec::new();
-    let mut failed = Vec::new();
-    for (label, success, is_optional_legacy) in results {
-        if success {
-            ok.push(label);
-        } else if !is_optional_legacy {
-            failed.push(label);
+    if depends.is_empty() && breaks.is_empty() {
+        return;
+    }
+    if let Some(ref cur) = current_sodium_ver {
+        if satisfies_all_constraints(cur, &depends, &breaks) {
+            return;
         }
     }
-    (ok, failed)
+
+    let loaders = format!("[\"{}\"]", loader_slug);
+    let Ok(versions) = fetch_versions(client, "sodium", Some(&loaders), Some(mc_version)) else {
+        return;
+    };
+    let ordered = order_versions_by_stability(&versions);
+    let matching = ordered.into_iter().find(|v| {
+        v.version_number
+            .as_deref()
+            .map(|vn| satisfies_all_constraints(vn, &depends, &breaks))
+            .unwrap_or(false)
+    });
+    if let Some(ver) = matching {
+        set_status(status, "🔄 Đang đồng bộ phiên bản Sodium tương thích...");
+        if let Ok(dest) = download_version_file(client, ContentKind::Mod, "sodium", ver, loader_slug, mc_version, mods_dir, status) {
+            remove_other_jars_with_mod_id(mods_dir, &dest, "sodium");
+        }
+    }
 }
 
 pub fn list_installed(kind: ContentKind, game_dir: &Path) -> Vec<InstalledItem> {
@@ -1144,4 +1274,71 @@ pub fn install_mrpack_from_modrinth(
     let res = install_mrpack_file(client, &tmp, game_dir, status);
     let _ = fs::remove_file(&tmp);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_fps_pack_excludes_heavy_stutter_mods() {
+        let slugs: Vec<&str> = FPS_PACK.iter().map(|(s, _)| *s).collect();
+        assert_eq!(slugs.len(), 20);
+        assert!(!slugs.contains(&"c2me-fabric"));
+        assert!(!slugs.contains(&"exordium"));
+        assert!(!slugs.contains(&"threadtweak"));
+        assert!(slugs.contains(&"sodium"));
+        assert!(slugs.contains(&"lithium"));
+    }
+
+    #[test]
+    fn test_order_versions_by_stability() {
+        let mk = |vn: &str, vt: &str| ProjectVersion {
+            version_number: Some(vn.to_string()),
+            version_type: Some(vt.to_string()),
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            files: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        let list = vec![
+            mk("0.4.0-alpha", "alpha"),
+            mk("0.8.14-beta.3", "beta"),
+            mk("0.6.13", "release"),
+        ];
+        let ordered = order_versions_by_stability(&list);
+        assert_eq!(ordered[0].version_number.as_deref(), Some("0.6.13"));
+        assert_eq!(ordered[1].version_number.as_deref(), Some("0.8.14-beta.3"));
+        assert_eq!(ordered[2].version_number.as_deref(), Some("0.4.0-alpha"));
+    }
+
+    #[test]
+    fn test_sodium_constraint_matching() {
+        let deps = vec!["0.9.3+mc26.3".to_string()];
+        let breaks = vec!["<=0.9.3-beta.1".to_string()];
+        assert!(!satisfies_all_constraints("0.9.2+mc26.3", &deps, &breaks));
+        assert!(satisfies_all_constraints("0.9.3+mc26.3", &deps, &breaks));
+
+        let deps_beta = vec!["0.8.14-beta.2+mc1.21.1".to_string()];
+        assert!(satisfies_all_constraints("0.8.14-beta.2+mc1.21.1", &deps_beta, &[]));
+        assert!(!satisfies_all_constraints("0.8.14-beta.3+mc1.21.1", &deps_beta, &[]));
+    }
+
+    #[test]
+    fn test_jar_fabric_id_and_java_parsing() {
+        let tmp = std::env::temp_dir().join("vn_launcher_test_c2me_java25.jar");
+        {
+            let f = fs::File::create(&tmp).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts).unwrap();
+            zw.write_all(br#"{"id":"c2me-opts-natives-math","version":"0.4.0","depends":{"java":">=25"}}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let (mid, req_java) = jar_fabric_id_and_java(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(mid.as_deref(), Some("c2me-opts-natives-math"));
+        assert_eq!(req_java, Some(25));
+    }
 }

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug)]
 pub struct DiagnosticReport {
     pub safe_ram_mb: u32,
     pub warnings: Vec<String>,
@@ -14,6 +15,17 @@ pub struct DiagnosticReport {
 /// 1. Duplicate/conflicting mod IDs or invalid Java module names (e.g. `_1._20._1`)
 /// 2. Loader mismatch (e.g. Fabric mod in Forge instance)
 /// 3. Available system RAM check (prevents OOM/freeze on weak PCs)
+/// Computes clamped safe RAM when `requested_mb` exceeds `avail_mb - 768`.
+pub fn clamp_ram_to_available(requested_mb: u32, avail_mb: u32) -> Option<u32> {
+    if avail_mb > 0 && requested_mb > avail_mb.saturating_sub(768) {
+        let clamped = avail_mb.saturating_sub(1024).max(1024).min(requested_mb);
+        if clamped < requested_mb {
+            return Some(clamped);
+        }
+    }
+    None
+}
+
 pub fn run_pre_launch_checks(
     config: &LauncherConfig,
     instance: &InstanceConfig,
@@ -40,15 +52,12 @@ pub fn run_pre_launch_checks(
     let total_mb = (sys.total_memory() / (1024 * 1024)) as u32;
     let mut safe_ram_mb = instance.ram_mb;
 
-    if avail_mb > 0 && instance.ram_mb > avail_mb.saturating_sub(768) {
-        let clamped = avail_mb.saturating_sub(1024).max(1024).min(instance.ram_mb);
-        if clamped < instance.ram_mb {
-            warnings.push(format!(
-                "RAM trống hiện tại ({} MB / {} MB) thấp hơn mức cấp phát ({} MB). Tự động hạ xuống {} MB để tránh treo máy.",
-                avail_mb, total_mb, instance.ram_mb, clamped
-            ));
-            safe_ram_mb = clamped;
-        }
+    if let Some(clamped) = clamp_ram_to_available(instance.ram_mb, avail_mb) {
+        warnings.push(format!(
+            "RAM trống hiện tại ({} MB / {} MB) thấp hơn mức cấp phát ({} MB). Tự động hạ xuống {} MB để tránh treo máy.",
+            avail_mb, total_mb, instance.ram_mb, clamped
+        ));
+        safe_ram_mb = clamped;
     }
 
     // 3. Scan enabled mods for duplicate mod_ids, invalid module names (e.g. _1._20._1), and loader mismatches
@@ -144,5 +153,59 @@ fn check_broken_jars_recursive(dir: &Path, depth: usize, warnings: &mut Vec<Stri
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{InstanceConfig, ModLoader};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn write_fabric_jar(path: &Path, json_body: &str) {
+        let f = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("fabric.mod.json", opts).unwrap();
+        zw.write_all(json_body.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn test_diagnostics_blocks_java25_mod_and_duplicate_id() {
+        let base = std::env::temp_dir().join("vn_launcher_diag_test");
+        let _ = fs::remove_dir_all(&base);
+        let inst = InstanceConfig::new("DiagTest", "1.21.1", ModLoader::Fabric);
+        let mut cfg = LauncherConfig::default();
+        cfg.custom_data_dir = base.to_string_lossy().to_string();
+        let mods_dir = cfg.instance_game_dir(&inst.id).join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        let status = Arc::new(Mutex::new(String::new()));
+        let fake_java = PathBuf::from(file!()); // existing file path for test
+
+        // 1. Java 25 mod on Java 21 instance must error
+        let j25 = mods_dir.join("c2me-0.4.0.jar");
+        write_fabric_jar(&j25, r#"{"id":"c2me","version":"0.4.0","depends":{"java":">=25"}}"#);
+        let err = run_pre_launch_checks(&cfg, &inst, 21, &fake_java, &status).unwrap_err();
+        assert!(err.contains("Java 25+"), "Unexpected error: {}", err);
+        let _ = fs::remove_file(&j25);
+
+        // 2. Duplicate mod_id must error
+        write_fabric_jar(&mods_dir.join("sodium-a.jar"), r#"{"id":"sodium","version":"0.6.0"}"#);
+        write_fabric_jar(&mods_dir.join("sodium-b.jar"), r#"{"id":"sodium","version":"0.6.1"}"#);
+        let err2 = run_pre_launch_checks(&cfg, &inst, 21, &fake_java, &status).unwrap_err();
+        assert!(err2.contains("trùng ID 'sodium'"), "Unexpected error: {}", err2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_deterministic_ram_clamping() {
+        assert_eq!(clamp_ram_to_available(3072, 6000), None);
+        assert_eq!(clamp_ram_to_available(4096, 2500), Some(1476));
+        assert_eq!(clamp_ram_to_available(4096, 1500), Some(1024));
+        assert_eq!(clamp_ram_to_available(1024, 1500), None);
     }
 }

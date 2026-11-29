@@ -76,8 +76,22 @@ impl crate::App {
         });
         ui.add_space(12.0);
 
+        if self.content_kind == ContentKind::Mod {
+            self.render_optimize_feedback_ui(ui, &inst, busy);
+        }
+
         if self.content_kind == ContentKind::Mod && inst.loader == ModLoader::Vanilla {
-            notice(ui, "Phiên bản này đang là Vanilla nên không chạy được mod. Vào Trang chủ → Bộ nạp mod → chọn Fabric.");
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    hint(
+                        ui,
+                        "Phiên bản này đang là Vanilla nên chưa thể chép mod vào. Hãy chọn bộ nạp mod (Fabric / NeoForge / Forge) trước khi tối ưu:",
+                    );
+                    if ui.add_enabled(!busy, btn_primary("⚡ Chọn Loader & Cài Mod Tối Ưu")).clicked() {
+                        self.install_pack(FPS_PACK, "Bộ Mod Tối Ưu");
+                    }
+                });
+            });
             ui.add_space(10.0);
         }
         if self.content_kind == ContentKind::Shader && !modrinth::has_mod(&gd, "iris") {
@@ -167,7 +181,7 @@ impl crate::App {
                 self.install_content(self.content_kind, slug, title);
             }
         }
-        if self.content_kind == ContentKind::Mod && inst.loader == ModLoader::Fabric {
+        if self.content_kind == ContentKind::Mod && inst.loader != ModLoader::Vanilla {
             let installed_snapshot = self.installed.clone();
             let have_count = FPS_PACK
                 .iter()
@@ -180,15 +194,20 @@ impl crate::App {
 
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⚡ Bộ Mod Tối Ưu Chuẩn Java (kèm Mic)").size(16.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("⚡ Tự Động Cài Mod Tối Ưu ({} · MC {})", inst.loader.label(), inst.mc_version))
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT),
+                    );
                     pill(ui, &format!("Đã có {}/{} mod", have_count, FPS_PACK.len()));
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let btn_label = if have_count == FPS_PACK.len() {
-                        format!("✓ Đã cài đủ {} Mod Tối Ưu (Bấm để kiểm tra lại)", FPS_PACK.len())
+                    let btn_label = if have_count > 0 {
+                        format!("⚡ Kiểm tra & Cài lại Mod Tối Ưu ({})", inst.loader.label())
                     } else {
-                        format!("⚡ Cài trọn bộ {} Mod Tối Ưu + Mic (1-Click)", FPS_PACK.len())
+                        format!("⚡ Tự động cài Mod Tối Ưu ({})", inst.loader.label())
                     };
                     if ui.add_enabled(!busy, btn_primary(&btn_label)).clicked() {
                         pack_install = true;
@@ -201,8 +220,8 @@ impl crate::App {
                 hint(
                     ui,
                     &format!(
-                        "Bộ mod tối ưu FPS, RAM, giảm lag & tiện ích từ bản Java thường (Sodium, Lithium, FerriteCore, ModernFix, BadOptimizations, Iris, AppleSkin, Inventory HUD+...) tương thích chuẩn cho Minecraft {}.",
-                        inst.mc_version
+                        "Tự lọc đúng phiên bản MC {}, loader {} và Java đang dùng, kiểm tra dependency trong JAR ở vùng tạm trước khi cài; mod chưa hỗ trợ sẽ được bỏ qua kèm lý do.",
+                        inst.mc_version, inst.loader.label()
                     ),
                 );
                 ui.add_space(6.0);
@@ -334,7 +353,7 @@ impl crate::App {
             ui.add_space(10.0);
 
             if pack_install {
-                self.install_pack(FPS_PACK, "Bộ 16 Mod Tối Ưu Chuẩn Java");
+                self.install_pack(FPS_PACK, "Bộ Mod Tối Ưu");
             }
             if dh_install {
                 self.install_content(ContentKind::Mod, DH_SLUG.into(), "Distant Horizons".into());

@@ -655,3 +655,19 @@ fn str_field(v: &Value, key: &str) -> Result<String, String> {
         .map(|s| s.to_string())
         .ok_or_else(|| format!("Phản hồi thiếu trường '{}'", key))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_account_debug_redacts_tokens() {
+        let mut acc = Account::offline("PlayerOne");
+        acc.access_token = "SECRET_ACCESS_TOKEN_123".into();
+        acc.refresh_token = "SECRET_REFRESH_TOKEN_456".into();
+        let dbg = format!("{:?}", acc);
+        assert!(!dbg.contains("SECRET_ACCESS_TOKEN_123"));
+        assert!(!dbg.contains("SECRET_REFRESH_TOKEN_456"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+}

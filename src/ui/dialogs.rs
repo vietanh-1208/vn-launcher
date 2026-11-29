@@ -110,7 +110,7 @@ impl crate::App {
             self.tab = Tab::Home;
             open = false;
             if should_install_pack {
-                self.install_pack(FPS_PACK, "Bộ 22 Mod Tối Ưu Ultra FPS");
+                self.install_pack(FPS_PACK, "Bộ Mod Tối Ưu");
             }
         }
         self.show_create = open;

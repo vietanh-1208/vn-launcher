@@ -42,6 +42,30 @@ pub fn prepare_and_launch(
     hw: &HardwareInfo,
     status: &Arc<Mutex<String>>,
 ) -> Result<Child, String> {
+    prepare_and_launch_inner(config, instance, account, override_server, hw, status, &[])
+}
+
+#[cfg(test)]
+pub fn prepare_and_launch_for_test(
+    config: &LauncherConfig,
+    instance: &InstanceConfig,
+    account: &LaunchAccount,
+    hw: &HardwareInfo,
+    status: &Arc<Mutex<String>>,
+    test_game_args: &[&str],
+) -> Result<Child, String> {
+    prepare_and_launch_inner(config, instance, account, None, hw, status, test_game_args)
+}
+
+fn prepare_and_launch_inner(
+    config: &LauncherConfig,
+    instance: &InstanceConfig,
+    account: &LaunchAccount,
+    override_server: Option<String>,
+    hw: &HardwareInfo,
+    status: &Arc<Mutex<String>>,
+    test_game_args: &[&str],
+) -> Result<Child, String> {
     let client = build_http_client(120)?;
 
     let shared_dir = config.shared_dir();
@@ -60,6 +84,11 @@ pub fn prepare_and_launch(
     ensure_high_perf_gpu(&java_exe);
 
     let diag = crate::diagnostics::run_pre_launch_checks(config, instance, java_major, &java_exe, status)?;
+    if let Some(first_warn) = diag.warnings.first() {
+        if let Ok(mut s) = status.lock() {
+            *s = format!("⚠ {}", first_warn);
+        }
+    }
     let mut effective_instance = instance.clone();
     effective_instance.ram_mb = diag.safe_ram_mb;
     let instance = &effective_instance;
@@ -113,7 +142,9 @@ pub fn prepare_and_launch(
         seen.insert(ga.clone());
         classpath.push(jar.clone());
     }
-    classpath.push(vanilla.client_jar.clone());
+    if !main_class.contains("bootstraplauncher") && !main_class.contains("modlauncher") {
+        classpath.push(vanilla.client_jar.clone());
+    }
 
     prepare_game_dir(&game_dir)?;
     if instance.loader == ModLoader::Fabric {
@@ -177,6 +208,7 @@ pub fn prepare_and_launch(
         "VN Launcher by Vanh".into(),
     ]);
     args.extend(extra_game_args);
+    args.extend(test_game_args.iter().map(|s| (*s).to_string()));
     if instance.fullscreen {
         args.push("--fullscreen".into());
     } else {

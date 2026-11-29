@@ -49,7 +49,7 @@ fn maven_coord_to_rel_path(name: &str) -> Option<String> {
     Some(format!("{}/{}/{}/{}", group, artifact, ver_clean, filename))
 }
 
-fn resolve_neoforge_version(client: &Client, mc_version: &str) -> Result<String, String> {
+pub(crate) fn resolve_neoforge_version(client: &Client, mc_version: &str) -> Result<String, String> {
     let prefix = if let Some(rest) = mc_version.strip_prefix("1.") {
         let mut p = rest.split('.');
         let minor = p.next().unwrap_or("21");
@@ -92,7 +92,7 @@ fn resolve_neoforge_version(client: &Client, mc_version: &str) -> Result<String,
         .ok_or_else(|| format!("Chưa có bản NeoForge cho Minecraft {}", mc_version))
 }
 
-fn resolve_forge_version(client: &Client, mc_version: &str) -> Result<String, String> {
+pub(crate) fn resolve_forge_version(client: &Client, mc_version: &str) -> Result<String, String> {
     #[derive(Deserialize)]
     struct PromoResp {
         promos: HashMap<String, String>,
