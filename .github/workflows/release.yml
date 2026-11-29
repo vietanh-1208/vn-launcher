@@ -51,6 +51,14 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: copy target\${{ matrix.target }}\release\vn-launcher.exe ${{ matrix.artifact }}
 
+      - name: Build Windows Setup Wizard
+        if: matrix.os == 'windows-latest'
+        shell: cmd
+        run: |
+          set TAG=${{ github.ref_name }}
+          if "%TAG%"=="" set TAG=v2.4.1
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:vn-launcher.ico /resource:target\${{ matrix.target }}\release\vn-launcher.exe,VNLauncher.exe /out:VN-Launcher-Setup-%TAG%.exe installer_wizard.cs
+
       - name: Package Unix
         if: matrix.os != 'windows-latest'
         run: tar -czf ${{ matrix.artifact }} -C target/${{ matrix.target }}/release vn-launcher
@@ -59,4 +67,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.artifact }}
+          fail_on_unmatched_files: false
+          files: |
+            ${{ matrix.artifact }}
+            VN-Launcher-Setup-*.exe
