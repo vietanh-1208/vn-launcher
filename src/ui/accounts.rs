@@ -199,6 +199,48 @@ impl crate::App {
                 });
             });
         });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            title(ui, "Đăng nhập Ely.by (Skin & Cape miễn phí)");
+            hint(ui, "Hỗ trợ hiện skin/cape Ely.by tự động qua authlib-injector khi vào game.");
+            ui.add_space(8.0);
+            let ely_state = self.ely_state.lock().map(|s| s.clone()).unwrap_or(LoginState::Idle);
+            let can_ely = !self.ely_login_input.trim().is_empty()
+                && !self.ely_pass_input.is_empty()
+                && !matches!(ely_state, LoginState::Requesting);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Email / Tên").color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.ely_login_input).desired_width(190.0).hint_text("email hoặc tên Ely.by"));
+                ui.label(RichText::new("Mật khẩu").color(MUTED));
+                let pass_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.ely_pass_input)
+                        .password(true)
+                        .desired_width(170.0)
+                        .hint_text("••••••••"),
+                );
+                let enter = pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.add_enabled(can_ely, btn_primary("Đăng nhập Ely.by")).clicked() || (enter && can_ely)) {
+                    self.start_elyby_login();
+                }
+            });
+            ui.add_space(6.0);
+            match ely_state {
+                LoginState::Requesting => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        hint(ui, "Đang đăng nhập Ely.by...");
+                    });
+                }
+                LoginState::Error(e) => {
+                    ui.label(RichText::new(e).color(RED));
+                }
+                LoginState::Done(name) => {
+                    ui.label(RichText::new(format!("Đăng nhập Ely.by thành công: {}", name)).strong().color(GREEN_DARK));
+                }
+                _ => {}
+            }
+        });
     }
 
     // ---------------- LOGS ----------------

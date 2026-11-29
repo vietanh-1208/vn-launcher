@@ -10,7 +10,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MS_DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
@@ -27,6 +27,7 @@ const LIVE_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
 pub enum AccountKind {
     Offline,
     Microsoft,
+    ElyBy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +67,7 @@ impl Account {
         match self.kind {
             AccountKind::Offline => "Offline",
             AccountKind::Microsoft => "Microsoft (Premium)",
+            AccountKind::ElyBy => "Ely.by (Skin & Cape)",
         }
     }
 }
@@ -460,10 +462,13 @@ fn minecraft_login_with_rps(
     })
 }
 
-/// Refreshes the Minecraft token if it expires within 10 minutes. Returns true if updated.
+/// Refreshes the Minecraft / Ely.by token if needed. Returns true if updated.
 pub fn ensure_fresh(client: &Client, client_id: &str, acc: &mut Account) -> Result<bool, String> {
-    if acc.kind != AccountKind::Microsoft {
+    if acc.kind == AccountKind::Offline {
         return Ok(false);
+    }
+    if acc.kind == AccountKind::ElyBy {
+        return elyby_validate_or_refresh(client, acc);
     }
     if acc.expires_at > now_secs() + 600 && !acc.access_token.is_empty() {
         return Ok(false);
@@ -479,6 +484,148 @@ pub fn ensure_fresh(client: &Client, client_id: &str, acc: &mut Account) -> Resu
     let (ms_access, ms_refresh) = refresh_ms_token(client, client_id.trim(), &acc.refresh_token)?;
     *acc = minecraft_login(client, &ms_access, &ms_refresh)?;
     Ok(true)
+}
+
+pub fn elyby_login(client: &Client, login: &str, password: &str) -> Result<Account, String> {
+    let user = login.trim();
+    if user.is_empty() || password.is_empty() {
+        return Err("Hãy nhập đầy đủ Email/Tên đăng nhập và Mật khẩu Ely.by.".into());
+    }
+    let client_token = format!("vnlauncher-{}", now_secs());
+    let resp = client
+        .post("https://authserver.ely.by/auth/authenticate")
+        .header("Accept", "application/json")
+        .json(&json!({
+            "username": user,
+            "password": password,
+            "clientToken": client_token,
+            "requestUser": false
+        }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .map_err(|e| format!("Không kết nối được Ely.by: {}", e))?;
+
+    let status = resp.status();
+    let v: Value = resp.json().unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = v
+            .get("errorMessage")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Sai tài khoản hoặc mật khẩu Ely.by.");
+        if msg.to_lowercase().contains("two factor") {
+            return Err("Tài khoản Ely.by này đang bật xác thực 2 lớp (2FA). Hãy nhập mật khẩu kèm mã 2FA (nếu có) hoặc tắt 2FA tạm thời.".into());
+        }
+        return Err(format!("Đăng nhập Ely.by thất bại: {}", msg));
+    }
+
+    let access_token = str_field(&v, "accessToken")?;
+    let ret_client_token = v
+        .get("clientToken")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&client_token)
+        .to_string();
+    let uuid = v
+        .pointer("/selectedProfile/id")
+        .and_then(|x| x.as_str())
+        .ok_or("Ely.by không trả về hồ sơ nhân vật.")?
+        .to_string();
+    let name = v
+        .pointer("/selectedProfile/name")
+        .and_then(|x| x.as_str())
+        .ok_or("Ely.by không trả về tên nhân vật.")?
+        .to_string();
+
+    Ok(Account {
+        id: format!("elyby:{}", uuid),
+        kind: AccountKind::ElyBy,
+        username: name,
+        uuid,
+        refresh_token: ret_client_token,
+        access_token,
+        expires_at: 0,
+        offline_skin: String::new(),
+        auth_provider: "elyby".into(),
+    })
+}
+
+fn elyby_validate_or_refresh(client: &Client, acc: &mut Account) -> Result<bool, String> {
+    if !acc.access_token.is_empty() {
+        let val_resp = client
+            .post("https://authserver.ely.by/auth/validate")
+            .json(&json!({
+                "accessToken": acc.access_token,
+                "clientToken": acc.refresh_token
+            }))
+            .timeout(Duration::from_secs(15))
+            .send();
+        if let Ok(r) = val_resp {
+            if r.status().is_success() {
+                return Ok(false);
+            }
+        }
+    }
+
+    let ref_resp = client
+        .post("https://authserver.ely.by/auth/refresh")
+        .json(&json!({
+            "accessToken": acc.access_token,
+            "clientToken": acc.refresh_token,
+            "requestUser": false
+        }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .map_err(|e| format!("Mất kết nối Ely.by: {}", e))?;
+    if !ref_resp.status().is_success() {
+        return Err("Phiên đăng nhập Ely.by đã hết hạn, hãy đăng nhập lại ở tab Tài khoản.".into());
+    }
+    let v: Value = ref_resp.json().map_err(|e| e.to_string())?;
+    acc.access_token = str_field(&v, "accessToken")?;
+    if let Some(name) = v.pointer("/selectedProfile/name").and_then(|x| x.as_str()) {
+        acc.username = name.to_string();
+    }
+    if let Some(uuid) = v.pointer("/selectedProfile/id").and_then(|x| x.as_str()) {
+        acc.uuid = uuid.to_string();
+    }
+    Ok(true)
+}
+
+pub fn ensure_authlib_injector(client: &Client, runtimes_dir: &Path) -> Result<PathBuf, String> {
+    let _ = fs::create_dir_all(runtimes_dir);
+    let jar_path = runtimes_dir.join("authlib-injector.jar");
+    if let Ok(meta) = fs::metadata(&jar_path) {
+        if meta.len() > 10_000 {
+            return Ok(jar_path);
+        }
+    }
+
+    let mut urls = Vec::new();
+    if let Ok(resp) = client
+        .get("https://authlib-injector.yushi.moe/artifact/latest.json")
+        .timeout(Duration::from_secs(12))
+        .send()
+    {
+        if let Ok(v) = resp.json::<Value>() {
+            if let Some(u) = v.get("download_url").and_then(|x| x.as_str()) {
+                urls.push(u.to_string());
+            }
+        }
+    }
+    urls.push("https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.5/authlib-injector-1.2.5.jar".to_string());
+
+    for url in urls {
+        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(30)).send() {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes() {
+                    if bytes.len() > 10_000 {
+                        fs::write(&jar_path, &bytes)
+                            .map_err(|e| format!("Không lưu được authlib-injector.jar: {}", e))?;
+                        return Ok(jar_path);
+                    }
+                }
+            }
+        }
+    }
+    Err("Không tải được authlib-injector.jar để hỗ trợ skin Ely.by.".into())
 }
 
 fn str_field(v: &Value, key: &str) -> Result<String, String> {

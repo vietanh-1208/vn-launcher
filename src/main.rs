@@ -138,6 +138,9 @@ pub(crate) struct App {
     pub(crate) pending_accounts: Arc<Mutex<Vec<Account>>>,
     pub(crate) client_id_input: String,
     pub(crate) ms_live_input: String,
+    pub(crate) ely_login_input: String,
+    pub(crate) ely_pass_input: String,
+    pub(crate) ely_state: Arc<Mutex<LoginState>>,
     pub(crate) update_state: Arc<Mutex<UpdateState>>,
     pub(crate) famous_mods: Arc<Mutex<Vec<FamousMod>>>,
     pub(crate) famous_packs: Arc<Mutex<Vec<FamousMod>>>,
@@ -286,6 +289,9 @@ impl App {
             pending_accounts: Arc::new(Mutex::new(Vec::new())),
             client_id_input,
             ms_live_input: String::new(),
+            ely_login_input: String::new(),
+            ely_pass_input: String::new(),
+            ely_state: Arc::new(Mutex::new(LoginState::Idle)),
             update_state,
             famous_mods,
             famous_packs,
@@ -366,6 +372,7 @@ impl App {
         thread::spawn(move || {
             let result = (|| -> Result<Child, String> {
                 let mut acc = account;
+                let mut ely_agent: Option<String> = None;
                 if acc.kind == AccountKind::Microsoft {
                     if let Ok(mut s) = status.lock() {
                         *s = "Đang kiểm tra đăng nhập Microsoft...".into();
@@ -376,6 +383,18 @@ impl App {
                             p.push(acc.clone());
                         }
                     }
+                } else if acc.kind == AccountKind::ElyBy {
+                    if let Ok(mut s) = status.lock() {
+                        *s = "Đang kiểm tra phiên Ely.by & authlib-injector...".into();
+                    }
+                    let client = mojang::build_http_client(30)?;
+                    if auth::ensure_fresh(&client, &cfg.ms_client_id, &mut acc)? {
+                        if let Ok(mut p) = pending.lock() {
+                            p.push(acc.clone());
+                        }
+                    }
+                    let jar = auth::ensure_authlib_injector(&client, &cfg.runtimes_dir())?;
+                    ely_agent = Some(format!("-javaagent:{}=ely.by", jar.display()));
                 }
                 let la = match acc.kind {
                     AccountKind::Offline => LaunchAccount {
@@ -384,6 +403,7 @@ impl App {
                         access_token: "0".into(),
                         user_type: "legacy".into(),
                         offline_skin: acc.offline_skin.clone(),
+                        javaagent_arg: None,
                     },
                     AccountKind::Microsoft => LaunchAccount {
                         username: acc.username.clone(),
@@ -391,6 +411,15 @@ impl App {
                         access_token: acc.access_token.clone(),
                         user_type: "msa".into(),
                         offline_skin: String::new(),
+                        javaagent_arg: None,
+                    },
+                    AccountKind::ElyBy => LaunchAccount {
+                        username: acc.username.clone(),
+                        uuid: acc.uuid.clone(),
+                        access_token: acc.access_token.clone(),
+                        user_type: "mojang".into(),
+                        offline_skin: String::new(),
+                        javaagent_arg: ely_agent,
                     },
                 };
                 prepare_and_launch(&cfg, &instance, &la, server, &hw, &status)
@@ -756,6 +785,38 @@ impl App {
                 Err(e) => return set(LoginState::Error(e)),
             };
             match auth::minecraft_login_live(&client, &access_token, &refresh_token) {
+                Ok(acc) => {
+                    let name = acc.username.clone();
+                    if let Ok(mut p) = pending.lock() {
+                        p.push(acc);
+                    }
+                    set(LoginState::Done(name));
+                }
+                Err(e) => set(LoginState::Error(e)),
+            }
+        });
+    }
+
+    pub(crate) fn start_elyby_login(&mut self) {
+        let login = self.ely_login_input.trim().to_string();
+        let pass = self.ely_pass_input.clone();
+        self.ely_pass_input.clear();
+        let state = Arc::clone(&self.ely_state);
+        let pending = Arc::clone(&self.pending_accounts);
+        if let Ok(mut s) = state.lock() {
+            *s = LoginState::Requesting;
+        }
+        thread::spawn(move || {
+            let set = |st: LoginState| {
+                if let Ok(mut s) = state.lock() {
+                    *s = st;
+                }
+            };
+            let client = match mojang::build_http_client(30) {
+                Ok(c) => c,
+                Err(e) => return set(LoginState::Error(e)),
+            };
+            match auth::elyby_login(&client, &login, &pass) {
                 Ok(acc) => {
                     let name = acc.username.clone();
                     if let Ok(mut p) = pending.lock() {

@@ -19,6 +19,7 @@ pub struct LaunchAccount {
     pub access_token: String,
     pub user_type: String,
     pub offline_skin: String,
+    pub javaagent_arg: Option<String>,
 }
 
 /// `--quickPlayMultiplayer` exists since 1.20; older versions use `--server/--port`.
@@ -137,6 +138,9 @@ pub fn prepare_and_launch(
 
     let mut args = build_jvm_args(instance, java_major, &vanilla.natives_dir, hw);
     args.extend(extra_jvm_args);
+    if let Some(ref agent) = account.javaagent_arg {
+        args.push(agent.clone());
+    }
     args.push("-cp".into());
     let cp_sep = if cfg!(windows) { ";" } else { ":" };
     args.push(
