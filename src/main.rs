@@ -144,6 +144,11 @@ pub(crate) struct App {
     pub(crate) ely_state: Arc<Mutex<LoginState>>,
     pub(crate) last_content_fp: u64,
     pub(crate) last_content_poll: std::time::Instant,
+    pub(crate) was_busy: bool,
+    pub(crate) cached_mods_flags: Option<(String, bool, bool, bool)>,
+    pub(crate) cached_worlds: Vec<(String, PathBuf, u64)>,
+    pub(crate) cached_worlds_inst: Option<String>,
+    pub(crate) worlds_needs_refresh: bool,
     pub(crate) update_state: Arc<Mutex<UpdateState>>,
     pub(crate) famous_mods: Arc<Mutex<Vec<FamousMod>>>,
     pub(crate) famous_packs: Arc<Mutex<Vec<FamousMod>>>,
@@ -297,6 +302,11 @@ impl App {
             ely_state: Arc::new(Mutex::new(LoginState::Idle)),
             last_content_fp: 0,
             last_content_poll: std::time::Instant::now(),
+            was_busy: false,
+            cached_mods_flags: None,
+            cached_worlds: Vec::new(),
+            cached_worlds_inst: None,
+            worlds_needs_refresh: true,
             update_state,
             famous_mods,
             famous_packs,
@@ -851,7 +861,14 @@ impl eframe::App for App {
                 sr.shrink_to_fit();
             }
         }
-        if self.tab == Tab::Content && self.last_content_poll.elapsed() >= Duration::from_millis(1500) {
+        if self.was_busy && !busy {
+            self.needs_refresh = true;
+            self.cached_mods_flags = None;
+            self.worlds_needs_refresh = true;
+        }
+        self.was_busy = busy;
+
+        if self.tab == Tab::Content && !busy && self.last_content_poll.elapsed() >= Duration::from_millis(1500) {
             self.last_content_poll = std::time::Instant::now();
             if let Some(inst) = self.selected() {
                 let fp = modrinth::content_dir_fingerprint(self.content_kind, &self.game_dir(&inst.id));
@@ -923,14 +940,13 @@ impl eframe::App for App {
             }
         }
 
-        if self.needs_refresh || busy {
+        if self.needs_refresh {
             self.installed = match self.selected() {
                 Some(inst) => modrinth::list_installed(self.content_kind, &self.game_dir(&inst.id)),
                 None => Vec::new(),
             };
-            if !busy {
-                self.needs_refresh = false;
-            }
+            self.cached_mods_flags = None;
+            self.needs_refresh = false;
         }
 
         self.bottom_bar(ctx, busy, running);
@@ -1179,9 +1195,16 @@ impl App {
         };
         let id = inst_snapshot.id.clone();
         let gd = self.game_dir(&id);
-        let has_dh = modrinth::has_mod(&gd, "distanthorizons");
-        let has_bobby = modrinth::has_mod(&gd, "bobby");
-        let has_sodium = modrinth::has_mod(&gd, "sodium");
+        let (has_dh, has_bobby, has_sodium) = match &self.cached_mods_flags {
+            Some((cid, dh, bo, so)) if cid == &id => (*dh, *bo, *so),
+            _ => {
+                let dh = modrinth::has_mod(&gd, "distanthorizons");
+                let bo = modrinth::has_mod(&gd, "bobby");
+                let so = modrinth::has_mod(&gd, "sodium");
+                self.cached_mods_flags = Some((id.clone(), dh, bo, so));
+                (dh, bo, so)
+            }
+        };
         let versions = self.version_list();
         let busy = self.busy.load(Ordering::SeqCst);
         let mut save = false;

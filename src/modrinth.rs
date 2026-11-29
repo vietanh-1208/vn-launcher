@@ -54,18 +54,15 @@ impl ContentKind {
     }
 }
 
-/// Full 22-mod Ultra-FPS suite for all Minecraft versions (1.16.5 -> 26.3+)
+/// Full 20-mod Ultra-FPS suite for all Minecraft versions (1.16.5 -> 26.3+)
 /// (Bobby / Distant Horizons 1024-chunk mods are NOT auto-installed here; they are optional 1-click downloads on the Home tab)
 pub const FPS_PACK: &[(&str, &str)] = &[
     ("fabric-api", "Fabric API – Thư viện nền tảng bắt buộc"),
     ("sodium", "Sodium – Tăng 300–500% FPS & tối ưu render GPU"),
-    ("c2me-fabric", "C2ME – Đa luồng hoá tạo & nạp chunk trên toàn bộ nhân CPU"),
     ("lithium", "Lithium – Tối ưu vật lý, AI quái & chunk tick"),
     ("ferrite-core", "FerriteCore – Giảm ~45% lượng RAM tiêu thụ"),
     ("modernfix", "ModernFix – Tăng tốc mở game, giảm RAM sâu & chống tràn bộ nhớ"),
     ("immediatelyfast", "ImmediatelyFast – Tối ưu render GUI, HUD, Entity & Block Entity"),
-    ("exordium", "Exordium – Đẩy tối đa FPS bằng cách đệm khung hình giao diện 2D/HUD"),
-    ("threadtweak", "ThreadTweak – Tối ưu độ ưu tiên luồng Render để giữ FPS cao ổn định"),
     ("entityculling", "EntityCulling – Ẩn thực thể/khối bị tường che khuất"),
     ("moreculling", "More Culling – Ẩn mặt khối, lá cây & khung vật phẩm bị khuất"),
     ("badoptimizations", "BadOptimizations – Tối ưu lightmap, bầu trời & các tác vụ thừa"),

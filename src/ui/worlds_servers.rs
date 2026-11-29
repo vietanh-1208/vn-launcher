@@ -34,23 +34,32 @@ impl crate::App {
                     if ui.add(btn_soft("📂 Mở thư mục saves")).clicked() {
                         self.open_folder(saves_dir.clone());
                     }
+                    if ui.add(btn_soft("🔄 Làm mới")).clicked() {
+                        self.worlds_needs_refresh = true;
+                    }
                 });
             });
         });
         ui.add_space(12.0);
 
-        let mut worlds: Vec<(String, PathBuf, u64)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&saves_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() && p.join("level.dat").exists() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    let bytes = optimizer::dir_size_bytes(&p);
-                    worlds.push((name, p, bytes));
+        if self.worlds_needs_refresh || self.cached_worlds_inst.as_deref() != Some(&inst.id) {
+            let mut worlds: Vec<(String, PathBuf, u64)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&saves_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && p.join("level.dat").exists() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let bytes = optimizer::dir_size_bytes(&p);
+                        worlds.push((name, p, bytes));
+                    }
                 }
             }
+            worlds.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            self.cached_worlds = worlds;
+            self.cached_worlds_inst = Some(inst.id.clone());
+            self.worlds_needs_refresh = false;
         }
-        worlds.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        let worlds = self.cached_worlds.clone();
 
         if worlds.is_empty() {
             card(ui, |ui| {
