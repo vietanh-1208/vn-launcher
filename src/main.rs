@@ -2,6 +2,7 @@
 
 mod auth;
 mod config;
+mod diagnostics;
 mod fabric;
 mod java;
 mod launcher;
@@ -141,6 +142,8 @@ pub(crate) struct App {
     pub(crate) ely_login_input: String,
     pub(crate) ely_pass_input: String,
     pub(crate) ely_state: Arc<Mutex<LoginState>>,
+    pub(crate) last_content_fp: u64,
+    pub(crate) last_content_poll: std::time::Instant,
     pub(crate) update_state: Arc<Mutex<UpdateState>>,
     pub(crate) famous_mods: Arc<Mutex<Vec<FamousMod>>>,
     pub(crate) famous_packs: Arc<Mutex<Vec<FamousMod>>>,
@@ -292,6 +295,8 @@ impl App {
             ely_login_input: String::new(),
             ely_pass_input: String::new(),
             ely_state: Arc::new(Mutex::new(LoginState::Idle)),
+            last_content_fp: 0,
+            last_content_poll: std::time::Instant::now(),
             update_state,
             famous_mods,
             famous_packs,
@@ -837,6 +842,25 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let busy = self.busy.load(Ordering::SeqCst);
         let running = self.game_running.load(Ordering::SeqCst);
+        if running && !self.avatar_cache.is_empty() {
+            // Free transient UI texture/search caches while game is running to keep RAM <30MB
+            self.avatar_cache.clear();
+            self.avatar_cache.shrink_to_fit();
+            if let Ok(mut sr) = self.search_results.lock() {
+                sr.clear();
+                sr.shrink_to_fit();
+            }
+        }
+        if self.tab == Tab::Content && self.last_content_poll.elapsed() >= Duration::from_millis(1500) {
+            self.last_content_poll = std::time::Instant::now();
+            if let Some(inst) = self.selected() {
+                let fp = modrinth::content_dir_fingerprint(self.content_kind, &self.game_dir(&inst.id));
+                if fp != self.last_content_fp {
+                    self.last_content_fp = fp;
+                    self.needs_refresh = true;
+                }
+            }
+        }
         if busy || self.searching.load(Ordering::SeqCst) {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if running || !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
@@ -1774,6 +1798,7 @@ mod tests {
             access_token: "0".into(),
             user_type: "legacy".into(),
             offline_skin: String::new(),
+            javaagent_arg: None,
         };
         let mut child = prepare_and_launch(&cfg, &vanilla_inst, &la, None, &optimizer::HardwareInfo::default(), &status)
             .expect("Vanilla 1.21.11 should launch");

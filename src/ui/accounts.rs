@@ -220,7 +220,7 @@ impl crate::App {
                         .hint_text("••••••••"),
                 );
                 let enter = pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.add_enabled(can_ely, btn_primary("Đăng nhập Ely.by")).clicked() || (enter && can_ely)) {
+                if ui.add_enabled(can_ely, btn_primary("Đăng nhập Ely.by")).clicked() || (enter && can_ely) {
                     self.start_elyby_login();
                 }
             });

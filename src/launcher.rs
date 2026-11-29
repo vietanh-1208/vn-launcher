@@ -59,6 +59,11 @@ pub fn prepare_and_launch(
     let java_exe = ensure_java_runtime(&client, &config.runtimes_dir(), java_major, &java_override, status)?;
     ensure_high_perf_gpu(&java_exe);
 
+    let diag = crate::diagnostics::run_pre_launch_checks(config, instance, java_major, &java_exe, status)?;
+    let mut effective_instance = instance.clone();
+    effective_instance.ram_mb = diag.safe_ram_mb;
+    let instance = &effective_instance;
+
     let mut classpath: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut extra_jvm_args: Vec<String> = Vec::new();

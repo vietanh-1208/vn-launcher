@@ -461,8 +461,9 @@ pub fn ensure_vanilla_version(
         }
     }
 
+    let pool_threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 2).clamp(4, 16);
     let io_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(24)
+        .num_threads(pool_threads)
         .build()
         .ok();
 
@@ -527,7 +528,7 @@ pub fn ensure_vanilla_version(
     let asset_index_file: AssetIndexFile =
         serde_json::from_str(&index_raw).map_err(|e| format!("Lỗi đọc asset index: {}", e))?;
 
-    let mut missing_assets: Vec<(String, PathBuf)> = Vec::new();
+    let mut missing_assets: Vec<(String, PathBuf, String)> = Vec::new();
     for obj in asset_index_file.objects.values() {
         let prefix = &obj.hash[0..2];
         let obj_path = objects_dir.join(prefix).join(&obj.hash);
@@ -536,7 +537,7 @@ pub fn ensure_vanilla_version(
                 "https://resources.download.minecraft.net/{}/{}",
                 prefix, obj.hash
             );
-            missing_assets.push((url, obj_path));
+            missing_assets.push((url, obj_path, obj.hash.clone()));
         }
     }
 
@@ -545,10 +546,10 @@ pub fn ensure_vanilla_version(
     missing_assets.dedup_by(|a, b| a.1 == b.1);
 
     if !missing_assets.is_empty() {
-        // Pre-create 2-char hex subdirectories once so 24 worker threads skip redundant create_dir_all syscalls
+        // Pre-create 2-char hex subdirectories once so worker threads skip redundant create_dir_all syscalls
         let mut prefixes: Vec<&str> = missing_assets
             .iter()
-            .filter_map(|(_, p)| p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()))
+            .filter_map(|(_, p, _)| p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()))
             .collect();
         prefixes.sort_unstable();
         prefixes.dedup();
@@ -566,8 +567,8 @@ pub fn ensure_vanilla_version(
         let run_assets = || -> Vec<String> {
             missing_assets
                 .par_iter()
-                .filter_map(|(url, dest)| {
-                    let res = download_file_verified(client, url, dest, None);
+                .filter_map(|(url, dest, hash)| {
+                    let res = download_file_verified(client, url, dest, Some(hash.as_str()));
                     let finished = done_assets.fetch_add(1, Ordering::Relaxed) + 1;
                     if finished % 50 == 0 || finished == total_assets {
                         set_status(
@@ -652,16 +653,21 @@ pub fn download_file_verified(
         match resp_res {
             Ok(mut resp) if resp.status().is_success() => {
                 let tmp_path = dest.with_extension("part");
-                let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+                let file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+                let mut writer = std::io::BufWriter::with_capacity(65536, file);
+                let mut hasher = Sha1::new();
                 let mut buf = [0u8; 65536];
                 let mut copy_ok = true;
                 loop {
                     match resp.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if file.write_all(&buf[..n]).is_err() {
+                            if writer.write_all(&buf[..n]).is_err() {
                                 copy_ok = false;
                                 break;
+                            }
+                            if expected_sha1.is_some() {
+                                hasher.update(&buf[..n]);
                             }
                         }
                         Err(_) => {
@@ -670,8 +676,13 @@ pub fn download_file_verified(
                         }
                     }
                 }
-                drop(file);
-                if copy_ok && verify_file_sha1(&tmp_path, expected_sha1) {
+                let flush_ok = writer.flush().is_ok();
+                drop(writer);
+                let hash_ok = match expected_sha1 {
+                    Some(exp) => format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(exp),
+                    None => true,
+                };
+                if copy_ok && flush_ok && hash_ok {
                     let _ = fs::rename(&tmp_path, dest);
                     return Ok(());
                 }
@@ -683,7 +694,8 @@ pub fn download_file_verified(
         if attempt == 4 {
             return Err(format!("Không thể tải file từ URL: {}", url));
         }
-        thread::sleep(Duration::from_millis(200));
+        let backoff_ms = 250u64 << (attempt - 1);
+        thread::sleep(Duration::from_millis(backoff_ms));
     }
     Ok(())
 }

@@ -247,6 +247,106 @@ pub struct InstalledItem {
     pub enabled: bool,
     pub size_kb: u64,
     pub is_dir: bool,
+    pub mod_id: Option<String>,
+    pub display_name: Option<String>,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub loader_hint: Option<String>,
+}
+
+#[derive(Default)]
+struct JarMetadata {
+    mod_id: Option<String>,
+    display_name: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    loader_hint: Option<String>,
+}
+
+fn parse_toml_field(content: &str, key: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim();
+                let cleaned = val.trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_jar_metadata(path: &Path) -> JarMetadata {
+    let Ok(file) = fs::File::open(path) else {
+        return JarMetadata::default();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return JarMetadata::default();
+    };
+
+    if let Ok(mut f) = archive.by_name("fabric.mod.json") {
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut f, &mut raw).is_ok() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return JarMetadata {
+                    mod_id: v.get("id").and_then(|x| x.as_str()).map(String::from),
+                    display_name: v.get("name").and_then(|x| x.as_str()).map(String::from),
+                    version: v.get("version").and_then(|x| x.as_str()).map(String::from),
+                    description: v.get("description").and_then(|x| x.as_str()).map(|s| {
+                        s.lines().next().unwrap_or(s).chars().take(120).collect()
+                    }),
+                    loader_hint: Some("fabric".into()),
+                };
+            }
+        }
+    }
+
+    for (entry_name, loader) in [
+        ("META-INF/neoforge.mods.toml", "neoforge"),
+        ("META-INF/mods.toml", "forge"),
+    ] {
+        if let Ok(mut f) = archive.by_name(entry_name) {
+            let mut raw = String::new();
+            if std::io::Read::read_to_string(&mut f, &mut raw).is_ok() {
+                return JarMetadata {
+                    mod_id: parse_toml_field(&raw, "modId"),
+                    display_name: parse_toml_field(&raw, "displayName"),
+                    version: parse_toml_field(&raw, "version"),
+                    description: parse_toml_field(&raw, "description").map(|s| s.chars().take(120).collect()),
+                    loader_hint: Some(loader.into()),
+                };
+            }
+        }
+    }
+
+    JarMetadata::default()
+}
+
+pub fn content_dir_fingerprint(kind: ContentKind, game_dir: &Path) -> u64 {
+    let dir = game_dir.join(kind.folder());
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut hash: u64 = 14695981039346656037;
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            for b in name.as_bytes() {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(1099511628211);
+            }
+        }
+        if let Ok(meta) = entry.metadata() {
+            hash ^= meta.len();
+            hash = hash.wrapping_mul(1099511628211);
+        }
+    }
+    hash
 }
 
 pub fn search(client: &Client, kind: ContentKind, query: &str, mc_version: &str, loader_slug: &str) -> Result<Vec<SearchHit>, String> {
@@ -549,7 +649,23 @@ pub fn list_installed(kind: ContentKind, game_dir: &Path) -> Vec<InstalledItem> 
             }
         };
         let size_kb = if is_dir { 0 } else { entry.metadata().map(|m| m.len() / 1024).unwrap_or(0) };
-        list.push(InstalledItem { name, path, enabled, size_kb, is_dir });
+        let meta = if kind == ContentKind::Mod && !is_dir {
+            parse_jar_metadata(&path)
+        } else {
+            JarMetadata::default()
+        };
+        list.push(InstalledItem {
+            name,
+            path,
+            enabled,
+            size_kb,
+            is_dir,
+            mod_id: meta.mod_id,
+            display_name: meta.display_name,
+            version: meta.version,
+            description: meta.description,
+            loader_hint: meta.loader_hint,
+        });
     }
     list.sort_by_key(|a| a.name.to_lowercase());
     list

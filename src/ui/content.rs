@@ -409,7 +409,13 @@ impl crate::App {
                 let items = self.installed.clone();
                 for item in items {
                     let friendly = if self.content_kind == ContentKind::Mod {
-                        modrinth::describe_mod_file(&item.name)
+                        item.display_name
+                            .as_deref()
+                            .map(|dn| match &item.version {
+                                Some(v) if !v.is_empty() && !v.starts_with("${") => format!("{} ({})", dn, v),
+                                _ => dn.to_string(),
+                            })
+                            .or_else(|| modrinth::describe_mod_file(&item.name).map(String::from))
                     } else {
                         None
                     };
@@ -417,18 +423,24 @@ impl crate::App {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.set_max_width(ui.available_width() - 140.0);
-                                if let Some(desc) = friendly {
+                                if let Some(ref desc) = friendly {
                                     ui.label(RichText::new(desc).size(14.0).strong().color(if item.enabled { TEXT } else { MUTED }));
                                 } else {
                                     ui.label(RichText::new(&item.name).size(14.0).strong().color(if item.enabled { TEXT } else { MUTED }));
                                 }
                                 let info = if item.is_dir { "Thư mục".to_string() } else { format!("{} KB", item.size_kb) };
                                 let state = if item.enabled { "Đang bật" } else { "Đã tắt" };
+                                let loader_tag = item.loader_hint.as_deref().map(|l| format!(" · {}", l)).unwrap_or_default();
                                 ui.label(
-                                    RichText::new(format!("{} · {} · File: {}", state, info, item.name))
+                                    RichText::new(format!("{} · {}{} · File: {}", state, info, loader_tag, item.name))
                                         .size(12.0)
                                         .color(if item.enabled { GREEN_DARK } else { MUTED }),
                                 );
+                                if let Some(ref mod_desc) = item.description {
+                                    if !mod_desc.is_empty() {
+                                        hint(ui, mod_desc);
+                                    }
+                                }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.add(btn_danger("Xoá")).clicked() {

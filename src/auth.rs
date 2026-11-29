@@ -30,7 +30,7 @@ pub enum AccountKind {
     ElyBy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
     pub kind: AccountKind,
@@ -46,6 +46,21 @@ pub struct Account {
     pub offline_skin: String,
     #[serde(default)]
     pub auth_provider: String,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .field("uuid", &self.uuid)
+            .field("refresh_token", &if self.refresh_token.is_empty() { "" } else { "[REDACTED]" })
+            .field("access_token", &if self.access_token.is_empty() { "" } else { "[REDACTED]" })
+            .field("expires_at", &self.expires_at)
+            .field("auth_provider", &self.auth_provider)
+            .finish()
+    }
 }
 
 impl Account {
@@ -101,7 +116,13 @@ impl AccountStore {
             let _ = fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     pub fn active(&self) -> Option<&Account> {
