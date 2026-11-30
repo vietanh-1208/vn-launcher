@@ -75,8 +75,9 @@ impl crate::App {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&name).size(15.5).strong().color(TEXT));
-                        ui.label(RichText::new(format!("Dung lượng: {:.1} MB", mb)).size(12.0).color(MUTED));
+                        let p = pal();
+                        ui.label(RichText::new(&name).size(15.5).strong().color(p.text));
+                        ui.label(RichText::new(format!("Dung lượng: {:.1} MB", mb)).size(12.0).color(p.muted));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(btn_soft("📂 Mở thư mục")).clicked() {
@@ -159,11 +160,20 @@ impl crate::App {
                 ui.add(egui::TextEdit::singleline(&mut self.new_server_addr).desired_width(240.0).hint_text("Địa chỉ IP, vd: play.server.vn"));
                 if ui.add(btn_primary("Lưu")).clicked() && !self.new_server_addr.trim().is_empty() {
                     let addr = self.new_server_addr.trim().to_string();
-                    let name = if self.new_server_name.trim().is_empty() { addr.clone() } else { self.new_server_name.trim().to_string() };
-                    self.config.saved_servers.push(ServerEntry { name, address: addr });
-                    self.new_server_name.clear();
-                    self.new_server_addr.clear();
-                    self.save();
+                    if crate::branding::is_pinned_server_address(&addr) {
+                        self.set_status(format!(
+                            "Máy chủ {} ({}) đã được ghim cố định ở đầu danh sách.",
+                            crate::branding::pinned_server_name(),
+                            crate::branding::pinned_server_address()
+                        ));
+                    } else {
+                        let name = if self.new_server_name.trim().is_empty() { addr.clone() } else { self.new_server_name.trim().to_string() };
+                        self.config.saved_servers.push(ServerEntry { name, address: addr });
+                        self.config.ensure_pinned_server_first();
+                        self.new_server_name.clear();
+                        self.new_server_addr.clear();
+                        self.save();
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -171,33 +181,40 @@ impl crate::App {
         });
         ui.add_space(12.0);
 
+        self.config.ensure_pinned_server_first();
         let running = self.game_running.load(Ordering::SeqCst) || self.busy.load(Ordering::SeqCst);
         let ping_map = self.server_pings.lock().map(|m| m.clone()).unwrap_or_default();
         let mut join: Option<String> = None;
         let mut remove: Option<usize> = None;
-        if self.config.saved_servers.is_empty() {
-            hint(ui, "Chưa lưu máy chủ nào.");
-        }
         for (i, s) in self.config.saved_servers.iter().enumerate() {
+            let is_pinned = i == 0 || crate::branding::is_pinned_server_address(&s.address);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        let p = pal();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&s.name).size(15.0).strong().color(TEXT));
+                            ui.label(RichText::new(&s.name).size(15.0).strong().color(p.text));
+                            if is_pinned {
+                                pill(ui, "Ghim cố định");
+                            }
                             if let Some(ping_opt) = ping_map.get(&s.address) {
                                 match ping_opt {
-                                    Some(ms) => pill(ui, &format!("🟢 Online · {} ms", ms)),
+                                    Some(ms) => pill(ui, &format!("Online · {} ms", ms)),
                                     None => {
-                                        ui.label(RichText::new("🔴 Offline / Không phản hồi").size(12.0).color(RED));
+                                        ui.label(RichText::new("Offline / Không phản hồi").size(12.0).color(p.red));
                                     }
                                 }
                             }
                         });
-                        ui.label(RichText::new(&s.address).size(12.5).color(GREEN_DARK));
+                        ui.label(RichText::new(&s.address).size(12.5).color(p.green_dark));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(btn_danger("Xoá")).clicked() {
-                            remove = Some(i);
+                        if !is_pinned {
+                            if ui.add(btn_danger("Xoá")).clicked() {
+                                remove = Some(i);
+                            }
+                        } else {
+                            hint(ui, "Máy chủ mặc định");
                         }
                         if ui.add_enabled(!running, btn_primary("Vào server")).clicked() {
                             join = Some(s.address.clone());
@@ -208,8 +225,9 @@ impl crate::App {
             ui.add_space(8.0);
         }
         if let Some(i) = remove {
-            self.config.saved_servers.remove(i);
-            self.save();
+            if self.config.remove_user_server(i) {
+                self.save();
+            }
         }
         if let Some(addr) = join {
             self.launch(ctx, Some(addr));

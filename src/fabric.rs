@@ -99,7 +99,7 @@ pub fn ensure_fabric_loader(
         let ga = extract_group_artifact(&lib.name);
         fabric_jars.push((ga, dest.clone()));
 
-        if !dest.exists() {
+        if !crate::mojang::verify_file_sha1(&dest, lib.sha1.as_deref()) {
             let base = lib
                 .url
                 .as_deref()

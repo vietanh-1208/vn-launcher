@@ -556,6 +556,10 @@ pub fn elyby_login(client: &Client, login: &str, password: &str) -> Result<Accou
         .ok_or("Ely.by không trả về tên nhân vật.")?
         .to_string();
 
+    let cached_skin = fetch_elyby_skin_png(client, &name)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
     Ok(Account {
         id: format!("elyby:{}", uuid),
         kind: AccountKind::ElyBy,
@@ -564,12 +568,68 @@ pub fn elyby_login(client: &Client, login: &str, password: &str) -> Result<Accou
         refresh_token: ret_client_token,
         access_token,
         expires_at: 0,
-        offline_skin: String::new(),
+        offline_skin: cached_skin,
         auth_provider: "elyby".into(),
     })
 }
 
+/// Fetches the user's active Ely.by skin PNG (`skinsystem.ely.by`) and caches it locally
+/// so both the launcher avatar preview and offline/cracked server fallback render their skin.
+pub fn fetch_elyby_skin_png(client: &Client, username: &str) -> Option<PathBuf> {
+    let uname = username.trim();
+    if uname.is_empty() {
+        return None;
+    }
+    let mut candidate_urls: Vec<String> = Vec::new();
+    for meta_url in [
+        format!("https://skinsystem.ely.by/textures/{}", uname),
+        format!("http://skinsystem.ely.by/textures/{}", uname),
+    ] {
+        if let Ok(r) = client.get(&meta_url).timeout(Duration::from_secs(8)).send() {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>() {
+                    if let Some(u) = v.pointer("/SKIN/url").and_then(|x| x.as_str()) {
+                        let https_u = if u.starts_with("http://skinsystem.ely.by/") {
+                            u.replacen("http://", "https://", 1)
+                        } else {
+                            u.to_string()
+                        };
+                        candidate_urls.push(https_u);
+                        candidate_urls.push(u.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    candidate_urls.push(format!("https://skinsystem.ely.by/skins/{}.png", uname));
+    candidate_urls.push(format!("http://skinsystem.ely.by/skins/{}.png", uname));
+
+    for url in candidate_urls {
+        if let Ok(r) = client.get(&url).timeout(Duration::from_secs(10)).send() {
+            if r.status().is_success() {
+                if let Ok(bytes) = r.bytes() {
+                    if bytes.len() > 100 && bytes.starts_with(b"\x89PNG") {
+                        let dest = skins_dir().join(format!("elyby_{}.png", uname));
+                        if fs::write(&dest, &bytes).is_ok() {
+                            return Some(dest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn elyby_validate_or_refresh(client: &Client, acc: &mut Account) -> Result<bool, String> {
+    let mut updated = false;
+    if acc.offline_skin.trim().is_empty() || !Path::new(acc.offline_skin.trim()).exists() {
+        if let Some(skin_path) = fetch_elyby_skin_png(client, &acc.username) {
+            acc.offline_skin = skin_path.to_string_lossy().to_string();
+            updated = true;
+        }
+    }
     if !acc.access_token.is_empty() {
         let val_resp = client
             .post("https://authserver.ely.by/auth/validate")
@@ -581,7 +641,7 @@ fn elyby_validate_or_refresh(client: &Client, acc: &mut Account) -> Result<bool,
             .send();
         if let Ok(r) = val_resp {
             if r.status().is_success() {
-                return Ok(false);
+                return Ok(updated);
             }
         }
     }
@@ -607,31 +667,43 @@ fn elyby_validate_or_refresh(client: &Client, acc: &mut Account) -> Result<bool,
     if let Some(uuid) = v.pointer("/selectedProfile/id").and_then(|x| x.as_str()) {
         acc.uuid = uuid.to_string();
     }
+    if let Some(skin_path) = fetch_elyby_skin_png(client, &acc.username) {
+        acc.offline_skin = skin_path.to_string_lossy().to_string();
+    }
     Ok(true)
 }
 
 pub fn ensure_authlib_injector(client: &Client, runtimes_dir: &Path) -> Result<PathBuf, String> {
     let _ = fs::create_dir_all(runtimes_dir);
     let jar_path = runtimes_dir.join("authlib-injector.jar");
-    if let Ok(meta) = fs::metadata(&jar_path) {
-        if meta.len() > 10_000 {
-            return Ok(jar_path);
-        }
-    }
+    let ver_marker_path = runtimes_dir.join("authlib-injector.sha256");
+    let has_cached_jar = fs::metadata(&jar_path).map(|m| m.len() > 10_000).unwrap_or(false);
+    let cached_sha = fs::read_to_string(&ver_marker_path).unwrap_or_default().trim().to_string();
 
     let mut urls = Vec::new();
+    let mut remote_sha = String::new();
     if let Ok(resp) = client
         .get("https://authlib-injector.yushi.moe/artifact/latest.json")
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(10))
         .send()
     {
         if let Ok(v) = resp.json::<Value>() {
+            if let Some(sha) = v.pointer("/checksums/sha256").and_then(|x| x.as_str()) {
+                remote_sha = sha.trim().to_string();
+            }
             if let Some(u) = v.get("download_url").and_then(|x| x.as_str()) {
                 urls.push(u.to_string());
             }
         }
     }
-    urls.push("https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.5/authlib-injector-1.2.5.jar".to_string());
+
+    // Reuse existing jar when SHA-256 already matches latest, or when offline with a cached jar
+    if has_cached_jar && ((!cached_sha.is_empty() && cached_sha == remote_sha) || (remote_sha.is_empty() && !cached_sha.is_empty())) {
+        return Ok(jar_path);
+    }
+
+    urls.push("https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar".to_string());
+    urls.push("https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar".to_string());
 
     for url in urls {
         if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(30)).send() {
@@ -640,11 +712,16 @@ pub fn ensure_authlib_injector(client: &Client, runtimes_dir: &Path) -> Result<P
                     if bytes.len() > 10_000 {
                         fs::write(&jar_path, &bytes)
                             .map_err(|e| format!("Không lưu được authlib-injector.jar: {}", e))?;
+                        let marker = if !remote_sha.is_empty() { remote_sha } else { "1.2.8".into() };
+                        let _ = fs::write(&ver_marker_path, marker);
                         return Ok(jar_path);
                     }
                 }
             }
         }
+    }
+    if has_cached_jar {
+        return Ok(jar_path);
     }
     Err("Không tải được authlib-injector.jar để hỗ trợ skin Ely.by.".into())
 }

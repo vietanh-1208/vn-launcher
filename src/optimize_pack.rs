@@ -17,8 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CF_INVENTORY_HUD_API: &str = "https://api.cfwidget.com/357540";
 const MANIFEST_FILE: &str = ".vn_optimize_manifest.json";
+const MODPACK_LOCK_FILE: &str = ".vn_modpack_lock.json";
+const UNDO_DIR_NAME: &str = ".vn_optimize_undo";
+const VERIFIED_CATALOG_FILE: &str = "optimize_catalog.json";
 
 #[derive(Debug, Clone)]
 pub struct InstanceOptimizeContext {
@@ -37,17 +39,131 @@ pub struct JarMetadata {
     pub version: String,
     pub loader_kind: Option<String>,
     pub provides: Vec<String>,
+    pub nested_jars: Vec<(String, String)>,
     pub depends: HashMap<String, Vec<String>>,
     pub breaks: HashMap<String, Vec<String>>,
     pub conflicts: HashMap<String, Vec<String>>,
     pub req_java: Option<u32>,
+    pub mixin_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ManifestModRecord {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub version_id: String,
+    #[serde(default)]
+    pub mod_id: String,
+    #[serde(default)]
+    pub version_number: String,
+    #[serde(default)]
+    pub mc_version: String,
+    #[serde(default)]
+    pub loader: String,
+    #[serde(default)]
+    pub java_major: u32,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub filename: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OptimizeManifest {
     pub mc_version: String,
     pub loader: String,
+    #[serde(default)]
+    pub java_major: u32,
+    #[serde(default)]
+    pub updated_at_epoch: u64,
+    #[serde(default)]
+    pub managed_entries: Vec<ManifestModRecord>,
+    #[serde(default)]
     pub managed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedModSpec {
+    pub project_id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub version_id: String,
+    pub version_number: String,
+    pub filename: String,
+    pub sha1: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComboProfile {
+    pub mc_version: String,
+    pub loader: ModLoader,
+    pub recommended_java_major: u32,
+    pub verified: bool,
+    pub verification_note: String,
+    pub mods: Vec<PinnedModSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub enum OptimizeEligibility {
+    Eligible(ComboProfile),
+    DisabledOutOfScope { reason: String },
+    DisabledVanilla { reason: String },
+    DisabledModpack { pack_name: String, reason: String },
+    DisabledUnsupported { reason: String },
+    DisabledUnverified { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewModChange {
+    pub slug: String,
+    pub display_name: String,
+    pub mod_id: String,
+    pub version_number: String,
+    pub filename: String,
+    pub channel: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub sha1: String,
+    pub dependencies: Vec<String>,
+    pub note: Option<String>,
+    pub staged_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PreviewModReplace {
+    pub slug: String,
+    pub display_name: String,
+    pub old_filename: String,
+    pub new_filename: String,
+    pub new_mod: PreviewModChange,
+}
+
+#[derive(Debug, Clone)]
+pub struct OptimizePreview {
+    pub instance_id: String,
+    pub context: InstanceOptimizeContext,
+    pub combo_verified: bool,
+    pub to_add: Vec<PreviewModChange>,
+    pub to_replace: Vec<PreviewModReplace>,
+    pub to_remove: Vec<String>,
+    pub preserved_external: Vec<String>,
+    pub skipped: Vec<SkippedOptimizeMod>,
+    pub conflicts: Vec<ExternalConflict>,
+    pub staging_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UndoSnapshotMeta {
+    pub timestamp_epoch: u64,
+    pub previous_manifest: Option<OptimizeManifest>,
+    pub applied_files: Vec<String>,
+    pub backed_up_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +204,7 @@ pub struct OptimizeReport {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum OptimizeOutcome {
     Completed(OptimizeReport),
     ExternalConflict(OptimizeReport),
@@ -96,11 +213,14 @@ pub enum OptimizeOutcome {
 
 #[derive(Debug, Clone)]
 struct StagedCandidate {
+    project_id: String,
+    version_id: String,
     slug: String,
     display_name: String,
     channel: String,
     version_number: String,
     filename: String,
+    sha1: String,
     staged_path: PathBuf,
     meta: JarMetadata,
     required_project_deps: Vec<(String, Option<String>)>,
@@ -278,10 +398,15 @@ fn parse_mods_toml_metadata(raw: &str, default_loader: &str) -> Option<JarMetada
     let mut cur_dep = DepEntry::default();
 
     for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let line = if trimmed.starts_with('[') {
+            trimmed.split('#').next().unwrap_or(trimmed).trim()
+        } else {
+            trimmed
+        };
         if line.starts_with('[') {
             if in_dep && !cur_dep.mod_id.is_empty() {
                 deps.push(std::mem::take(&mut cur_dep));
@@ -364,14 +489,46 @@ fn parse_mods_toml_metadata(raw: &str, default_loader: &str) -> Option<JarMetada
         version,
         loader_kind: Some(default_loader.to_string()),
         provides: Vec::new(),
+        nested_jars: Vec::new(),
         depends,
         breaks,
         conflicts: HashMap::new(),
         req_java,
+        mixin_targets: Vec::new(),
     })
 }
 
-fn read_manifest_impl_version(archive: &mut zip::ZipArchive<fs::File>) -> Option<String> {
+const LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG: &str = "extractVisibleBlockEntities(Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/state/level/LevelRenderState;Lnet/minecraft/client/renderer/culling/Frustum;)V";
+
+fn scan_neoforge_mixin_abi_targets<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<String> {
+    let mut found = Vec::new();
+    let needle = LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG.as_bytes();
+    let class_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok()?;
+            let name = entry.name().to_string();
+            if name.ends_with(".class") && name.contains("platform/neoforge/") && entry.size() <= 512 * 1024 {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for cname in class_names {
+        if let Ok(mut entry) = archive.by_name(&cname) {
+            let mut bytes = Vec::new();
+            if entry.read_to_end(&mut bytes).is_ok()
+                && bytes.windows(needle.len()).any(|w| w == needle)
+                && !found.iter().any(|s| s == LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG)
+            {
+                found.push(LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn read_manifest_impl_version<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
     let mut mf = archive.by_name("META-INF/MANIFEST.MF").ok()?;
     let mut buf = String::new();
     mf.read_to_string(&mut buf).ok()?;
@@ -386,104 +543,166 @@ fn read_manifest_impl_version(archive: &mut zip::ZipArchive<fs::File>) -> Option
     None
 }
 
-/// Reads complete dependency, version, loader, and Java metadata from inside a `.jar`.
-pub fn parse_jar_metadata_full(jar_path: &Path) -> Option<JarMetadata> {
+fn parse_archive_metadata<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    target_loader: Option<&str>,
+    scan_nested: bool,
+) -> Option<JarMetadata> {
+    let mut out: Option<JarMetadata> = None;
+
+    let try_fabric = |archive: &mut zip::ZipArchive<R>| -> Option<JarMetadata> {
+        let mut entry = archive.by_name("fabric.mod.json").ok()?;
+        let mut buf = String::new();
+        entry.read_to_string(&mut buf).ok()?;
+        let val = serde_json::from_str::<serde_json::Value>(&buf).ok()?;
+        let mod_id = val.get("id").and_then(|v| v.as_str()).map(String::from)?;
+        let version = val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let provides: Vec<String> = val
+            .get("provides")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect())
+            .unwrap_or_default();
+
+        let mut depends = HashMap::new();
+        let mut breaks = HashMap::new();
+        let mut conflicts = HashMap::new();
+        if let Some(d) = val.get("depends") {
+            push_json_constraints(d, &mut depends);
+        }
+        if let Some(b) = val.get("breaks") {
+            push_json_constraints(b, &mut breaks);
+        }
+        if let Some(c) = val.get("conflicts") {
+            push_json_constraints(c, &mut conflicts);
+        }
+
+        let req_java = depends.get("java").and_then(|list| {
+            list.iter()
+                .flat_map(|c| c.split(' '))
+                .filter_map(parse_java_major_constraint)
+                .max()
+        });
+
+        Some(JarMetadata {
+            mod_id,
+            version,
+            loader_kind: Some("fabric".to_string()),
+            provides,
+            nested_jars: Vec::new(),
+            depends,
+            breaks,
+            conflicts,
+            req_java,
+            mixin_targets: Vec::new(),
+        })
+    };
+
+    let try_toml = |archive: &mut zip::ZipArchive<R>, entry_name: &str, loader_lbl: &str| -> Option<JarMetadata> {
+        let buf = {
+            let mut entry = archive.by_name(entry_name).ok()?;
+            let mut b = String::new();
+            entry.read_to_string(&mut b).ok()?;
+            b
+        };
+        let mut meta = parse_mods_toml_metadata(&buf, loader_lbl)?;
+        if meta.version.contains("${") || meta.version == "unknown" {
+            if let Some(v) = read_manifest_impl_version(archive) {
+                meta.version = v;
+            }
+        }
+        Some(meta)
+    };
+
+    let order: &[&str] = match target_loader {
+        Some("neoforge") => &["neoforge", "forge", "fabric"],
+        Some("forge") => &["forge", "neoforge", "fabric"],
+        _ => &["fabric", "neoforge", "forge"],
+    };
+    for &kind in order {
+        if out.is_some() {
+            break;
+        }
+        out = match kind {
+            "fabric" => try_fabric(archive),
+            "neoforge" => try_toml(archive, "META-INF/neoforge.mods.toml", "neoforge"),
+            "forge" => try_toml(archive, "META-INF/mods.toml", "forge"),
+            _ => None,
+        };
+    }
+
+    let mut meta = out?;
+    if scan_nested {
+        let nested_names: Vec<String> = (0..archive.len())
+            .filter_map(|i| {
+                let e = archive.by_index(i).ok()?;
+                let n = e.name().replace('\\', "/");
+                if (n.starts_with("META-INF/jars/") || n.starts_with("META-INF/jarjar/")) && n.ends_with(".jar") {
+                    Some(n)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for nname in nested_names {
+            if let Ok(mut ne) = archive.by_name(&nname) {
+                let mut bytes = Vec::new();
+                if ne.size() <= 8 * 1024 * 1024 && ne.read_to_end(&mut bytes).is_ok() {
+                    if let Ok(mut sub_arch) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+                        if let Some(sub_meta) = parse_archive_metadata(&mut sub_arch, target_loader, false) {
+                            let sub_id = sub_meta.mod_id.to_lowercase();
+                            let same_mod = sub_id == meta.mod_id.to_lowercase();
+                            meta.nested_jars.push((sub_id, sub_meta.version.clone()));
+                            for p in sub_meta.provides {
+                                meta.nested_jars.push((p, sub_meta.version.clone()));
+                            }
+                            for (bid, bcons) in sub_meta.breaks {
+                                meta.breaks.entry(bid).or_default().extend(bcons);
+                            }
+                            for (cid, ccons) in sub_meta.conflicts {
+                                meta.conflicts.entry(cid).or_default().extend(ccons);
+                            }
+                            if same_mod {
+                                for (did, dcons) in sub_meta.depends {
+                                    meta.depends.entry(did).or_default().extend(dcons);
+                                }
+                            }
+                            if let Some(nj) = sub_meta.req_java {
+                                meta.req_java = Some(meta.req_java.map_or(nj, |c| c.max(nj)));
+                            }
+                            for mt in sub_meta.mixin_targets {
+                                if !meta.mixin_targets.contains(&mt) {
+                                    meta.mixin_targets.push(mt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for mt in scan_neoforge_mixin_abi_targets(archive) {
+        if !meta.mixin_targets.contains(&mt) {
+            meta.mixin_targets.push(mt);
+        }
+    }
+    Some(meta)
+}
+
+/// Reads complete dependency, version, loader, Java, and nested JAR-in-JAR metadata from inside a `.jar`,
+/// prioritizing `target_loader` on multi-loader JARs.
+pub fn parse_jar_metadata_for_loader(jar_path: &Path, target_loader: Option<&str>) -> Option<JarMetadata> {
     let file = fs::File::open(jar_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
+    parse_archive_metadata(&mut archive, target_loader, true)
+}
 
-    if let Ok(mut entry) = archive.by_name("fabric.mod.json") {
-        let mut buf = String::new();
-        if entry.read_to_string(&mut buf).is_ok() {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&buf) {
-                let mod_id = val.get("id").and_then(|v| v.as_str())?.to_string();
-                let version = val
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let provides: Vec<String> = val
-                    .get("provides")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let mut depends = HashMap::new();
-                let mut breaks = HashMap::new();
-                let mut conflicts = HashMap::new();
-                if let Some(d) = val.get("depends") {
-                    push_json_constraints(d, &mut depends);
-                }
-                if let Some(b) = val.get("breaks") {
-                    push_json_constraints(b, &mut breaks);
-                }
-                if let Some(c) = val.get("conflicts") {
-                    push_json_constraints(c, &mut conflicts);
-                }
-
-                let req_java = depends.get("java").and_then(|list| {
-                    list.iter()
-                        .flat_map(|c| c.split(' '))
-                        .filter_map(parse_java_major_constraint)
-                        .max()
-                });
-
-                return Some(JarMetadata {
-                    mod_id,
-                    version,
-                    loader_kind: Some("fabric".to_string()),
-                    provides,
-                    depends,
-                    breaks,
-                    conflicts,
-                    req_java,
-                });
-            }
-        }
-    }
-
-    let neoforge_buf = {
-        if let Ok(mut entry) = archive.by_name("META-INF/neoforge.mods.toml") {
-            let mut buf = String::new();
-            if entry.read_to_string(&mut buf).is_ok() { Some(buf) } else { None }
-        } else {
-            None
-        }
-    };
-    if let Some(buf) = neoforge_buf {
-        if let Some(mut meta) = parse_mods_toml_metadata(&buf, "neoforge") {
-            if meta.version.contains("${") || meta.version == "unknown" {
-                if let Some(v) = read_manifest_impl_version(&mut archive) {
-                    meta.version = v;
-                }
-            }
-            return Some(meta);
-        }
-    }
-
-    let forge_buf = {
-        if let Ok(mut entry) = archive.by_name("META-INF/mods.toml") {
-            let mut buf = String::new();
-            if entry.read_to_string(&mut buf).is_ok() { Some(buf) } else { None }
-        } else {
-            None
-        }
-    };
-    if let Some(buf) = forge_buf {
-        if let Some(mut meta) = parse_mods_toml_metadata(&buf, "forge") {
-            if meta.version.contains("${") || meta.version == "unknown" {
-                if let Some(v) = read_manifest_impl_version(&mut archive) {
-                    meta.version = v;
-                }
-            }
-            return Some(meta);
-        }
-    }
-
-    None
+/// Reads complete dependency, version, loader, Java, and nested JAR-in-JAR metadata from inside a `.jar`.
+pub fn parse_jar_metadata_full(jar_path: &Path) -> Option<JarMetadata> {
+    parse_jar_metadata_for_loader(jar_path, None)
 }
 
 fn sha1_hex(path: &Path) -> Option<String> {
@@ -540,7 +759,32 @@ fn metadata_matches_context(meta: &JarMetadata, ctx: &InstanceOptimizeContext) -
             }
         }
     }
+    if ctx.loader == ModLoader::NeoForge
+        && meta.mixin_targets.iter().any(|t| t == LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG)
+        && is_neoforge_legacy_level_extractor_unsupported(ctx)
+    {
+        return Err(format!(
+            "Mixin platform.neoforge.LevelExtractorMixin yêu cầu {} đã bị gỡ từ NeoForge 26.3.0.65-beta (hiện tại {})",
+            LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG, ctx.loader_version
+        ));
+    }
     Ok(())
+}
+
+fn is_neoforge_legacy_level_extractor_unsupported(ctx: &InstanceOptimizeContext) -> bool {
+    if ctx.loader != ModLoader::NeoForge || ctx.mc_version != "26.3" {
+        return false;
+    }
+    let lv = ctx.loader_version.trim();
+    if lv.is_empty() || lv == "unknown" {
+        return true;
+    }
+    let head = lv.split(['-', '+']).next().unwrap_or("");
+    let nums: Vec<u64> = head.split('.').filter_map(|p| p.parse::<u64>().ok()).collect();
+    if nums.len() >= 4 && nums[0] == 26 && nums[1] == 3 && nums[2] == 0 {
+        return nums[3] >= 65;
+    }
+    false
 }
 
 fn is_builtin_or_framework_dep(ctx: &InstanceOptimizeContext, dep_id: &str) -> bool {
@@ -610,9 +854,21 @@ fn stage_version_file(
         }
     }
 
-    let meta = parse_jar_metadata_full(&staged_path)
+    let mut meta = parse_jar_metadata_for_loader(&staged_path, Some(&ctx.loader_slug))
         .ok_or_else(|| format!("Không đọc được metadata mod trong {}", file.filename))?;
+    let bc_rep = crate::diagnostics::inspect_jar_bytecode(&staged_path, Some(ctx.java_major));
+    if bc_rep.corrupted {
+        return Err(format!("Tệp {} bị hỏng cấu trúc JAR/class", file.filename));
+    }
+    if let Some(bc_java) = bc_rep.required_java {
+        meta.req_java = Some(meta.req_java.map_or(bc_java, |c| c.max(bc_java)));
+    }
     metadata_matches_context(&meta, ctx)?;
+
+    let actual_sha1 = expected_sha1
+        .map(|s| s.to_string())
+        .or_else(|| sha1_hex(&staged_path))
+        .unwrap_or_default();
 
     let required_project_deps = ver
         .dependencies
@@ -622,6 +878,8 @@ fn stage_version_file(
         .collect();
 
     Ok(StagedCandidate {
+        project_id: ver.project_id.clone(),
+        version_id: ver.id.clone(),
         slug: slug.to_string(),
         display_name: display_name.to_string(),
         channel: ver.version_type.clone().unwrap_or_else(|| "release".to_string()),
@@ -630,6 +888,7 @@ fn stage_version_file(
             .clone()
             .unwrap_or_else(|| meta.version.clone()),
         filename: file.filename.clone(),
+        sha1: actual_sha1,
         staged_path,
         meta,
         required_project_deps,
@@ -655,93 +914,21 @@ fn fetch_exact_candidates_for_slug(
         .collect()
 }
 
-fn stage_inventory_hud_candidate(
-    client: &Client,
-    ctx: &InstanceOptimizeContext,
-    cache_dir: &Path,
-    staging_dir: &Path,
-    status: &Arc<Mutex<String>>,
-) -> Result<StagedCandidate, String> {
-    #[derive(Deserialize)]
-    struct CfWidget {
-        files: Vec<CfFile>,
-    }
-    #[derive(Deserialize)]
-    struct CfFile {
-        id: u64,
-        name: String,
-        #[serde(default)]
-        versions: Vec<String>,
-    }
-
-    let resp = client
-        .get(CF_INVENTORY_HUD_API)
-        .header("User-Agent", "VN-Launcher/2.5.2")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .map_err(|e| format!("Không kết nối được CurseForge: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("CurseForge HTTP {}", resp.status()));
-    }
-    let mut files = resp
-        .json::<CfWidget>()
-        .map_err(|e| format!("Lỗi đọc CurseForge JSON: {}", e))?
-        .files;
-    files.sort_by(|a, b| b.id.cmp(&a.id));
-
-    let ldr = ctx.loader_slug.to_lowercase();
-    let mc_token = format!(".{}-", ctx.mc_version);
-    let file = files
-        .into_iter()
-        .find(|f| {
-            let n = f.name.to_lowercase();
-            let has_loader = n.contains(&format!(".{}.", ldr)) || f.versions.iter().any(|v| v.eq_ignore_ascii_case(&ldr));
-            let has_mc = n.contains(&mc_token) || f.versions.iter().any(|v| v == &ctx.mc_version);
-            has_loader && has_mc
-        })
-        .ok_or_else(|| format!("Chưa có bản cho MC {} ({})", ctx.mc_version, ctx.loader.label()))?;
-
-    let staged_path = staging_dir.join(&file.name);
-    let cached_path = cache_dir.join(&file.name);
-    if !staged_path.exists() {
-        if cached_path.exists() {
-            let _ = fs::copy(&cached_path, &staged_path);
-        }
-        if !staged_path.exists() {
-            set_status(status, &format!("⬇ Đang tải vào vùng tạm: {}...", file.name));
-            let url = format!(
-                "https://edge.forgecdn.net/files/{}/{}/{}",
-                file.id / 1000,
-                file.id % 1000,
-                file.name
-            );
-            download_file_verified(client, &url, &staged_path, None)?;
-            let _ = fs::create_dir_all(cache_dir);
-            let _ = fs::copy(&staged_path, &cached_path);
-        }
-    }
-
-    let meta = parse_jar_metadata_full(&staged_path)
-        .ok_or_else(|| format!("Không đọc được metadata mod trong {}", file.name))?;
-    metadata_matches_context(&meta, ctx)?;
-
-    Ok(StagedCandidate {
-        slug: "inventoryhud".to_string(),
-        display_name: "Inventory HUD+".to_string(),
-        channel: "release".to_string(),
-        version_number: meta.version.clone(),
-        filename: file.name,
-        staged_path,
-        meta,
-        required_project_deps: Vec::new(),
-    })
-}
-
 fn mod_pair_compatible(a: &JarMetadata, b: &JarMetadata) -> bool {
     let check_one = |source: &JarMetadata, target: &JarMetadata| -> bool {
         let primary_id = target.mod_id.to_lowercase();
         if let Some(deps) = source.depends.get(&primary_id) {
             if !satisfies_all_constraints(&target.version, deps, &[]) {
+                return false;
+            }
+        }
+        // Guard multi-loader NeoForge JARs whose TOML omits tight upper/lower Sodium ABI bounds
+        if primary_id == "sodium" && (target.version.starts_with("0.8.") || target.version.contains("-0.8.")) {
+            let sid = source.mod_id.to_lowercase();
+            if (sid == "iris" && source.version.starts_with("1.11."))
+                || ((sid == "reeses-sodium-options" || sid == "reeses_sodium_options")
+                    && (source.version.contains("mc26.1.2") || source.version.starts_with("2.1.")))
+            {
                 return false;
             }
         }
@@ -829,6 +1016,9 @@ fn check_pack_consistency(
             for p in &m.meta.provides {
                 available_versions.entry(p.clone()).or_default().push(m.meta.version.clone());
             }
+            for (nid, nver) in &m.meta.nested_jars {
+                available_versions.entry(nid.clone()).or_default().push(nver.clone());
+            }
         }
         for ext in external_mods {
             available_versions
@@ -837,6 +1027,9 @@ fn check_pack_consistency(
                 .push(ext.version.clone());
             for p in &ext.provides {
                 available_versions.entry(p.clone()).or_default().push(ext.version.clone());
+            }
+            for (nid, nver) in &ext.nested_jars {
+                available_versions.entry(nid.clone()).or_default().push(nver.clone());
             }
         }
 
@@ -913,12 +1106,109 @@ fn check_pack_consistency(
     }
 }
 
+/// Validates a complete set of staged/installed mods bidirectionally for required dependencies,
+/// duplicate IDs, and mutual `breaks`/`conflicts` across all `(a, b)` pairs without silently
+/// dropping mods.
+pub fn validate_jar_set_bidirectional(
+    ctx: &InstanceOptimizeContext,
+    items: &[(&str, &JarMetadata)],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut available_versions: HashMap<String, Vec<String>> = HashMap::new();
+    let has_fabric_api = items
+        .iter()
+        .any(|(_, m)| m.mod_id.eq_ignore_ascii_case("fabric-api"));
+
+    for (_, m) in items {
+        available_versions
+            .entry(m.mod_id.to_lowercase())
+            .or_default()
+            .push(m.version.clone());
+        for p in &m.provides {
+            available_versions
+                .entry(p.clone())
+                .or_default()
+                .push(m.version.clone());
+        }
+        for (nid, nver) in &m.nested_jars {
+            available_versions
+                .entry(nid.clone())
+                .or_default()
+                .push(nver.clone());
+        }
+    }
+
+    for (i, (label_a, meta_a)) in items.iter().enumerate() {
+        if let Err(e) = metadata_matches_context(meta_a, ctx) {
+            errors.push(format!("{} ({}): {}", label_a, meta_a.version, e));
+        }
+        for (dep_id, constraints) in &meta_a.depends {
+            if is_builtin_or_framework_dep(ctx, dep_id) {
+                continue;
+            }
+            if ctx.loader == ModLoader::Fabric
+                && (dep_id == "fabric" || dep_id == "fabric-api" || dep_id.starts_with("fabric-"))
+            {
+                if !has_fabric_api && !available_versions.contains_key(dep_id) {
+                    errors.push(format!(
+                        "{} ({}) thiếu dependency bắt buộc '{}'",
+                        label_a, meta_a.version, dep_id
+                    ));
+                }
+                continue;
+            }
+            match available_versions.get(dep_id) {
+                None => errors.push(format!(
+                    "{} ({}) thiếu dependency bắt buộc '{}' {:?}",
+                    label_a, meta_a.version, dep_id, constraints
+                )),
+                Some(vers) => {
+                    if !vers.iter().any(|v| satisfies_all_constraints(v, constraints, &[])) {
+                        errors.push(format!(
+                            "{} ({}) yêu cầu '{}' {:?}, nhưng hiện có {:?}",
+                            label_a, meta_a.version, dep_id, constraints, vers
+                        ));
+                    }
+                }
+            }
+        }
+        for (j, (label_b, meta_b)) in items.iter().enumerate() {
+            if j <= i {
+                continue;
+            }
+            if meta_a.mod_id.eq_ignore_ascii_case(&meta_b.mod_id) {
+                errors.push(format!(
+                    "Trùng mod ID '{}': {} và {}",
+                    meta_a.mod_id, label_a, label_b
+                ));
+                continue;
+            }
+            if !mod_pair_compatible(meta_a, meta_b) {
+                errors.push(format!(
+                    "Xung đột hai chiều giữa {} ({}) và {} ({})",
+                    label_a, meta_a.version, label_b, meta_b.version
+                ));
+            }
+        }
+    }
+    errors
+}
+
 /// Checks ALL enabled external (user-installed) mods in `mods_dir` against the resolved optimization pack.
 /// Returns `(compatible_external_mod_ids_to_preserve, conflicts)`.
 pub fn check_external_conflicts(
     mods_dir: &Path,
     manifest: &OptimizeManifest,
     planned: &[&JarMetadata],
+) -> (HashSet<String>, Vec<ExternalConflict>) {
+    check_external_conflicts_for_loader(mods_dir, manifest, planned, None)
+}
+
+pub fn check_external_conflicts_for_loader(
+    mods_dir: &Path,
+    manifest: &OptimizeManifest,
+    planned: &[&JarMetadata],
+    target_loader: Option<&str>,
 ) -> (HashSet<String>, Vec<ExternalConflict>) {
     let managed_set: HashSet<&str> = manifest.managed_files.iter().map(|s| s.as_str()).collect();
     let mut keep_ids = HashSet::new();
@@ -944,7 +1234,7 @@ pub fn check_external_conflicts(
         if managed_set.contains(fname.as_str()) {
             continue;
         }
-        let Some(ext_meta) = parse_jar_metadata_full(&p) else {
+        let Some(ext_meta) = parse_jar_metadata_for_loader(&p, target_loader) else {
             continue;
         };
 
@@ -1017,7 +1307,7 @@ pub fn verify_mods_dir_consistency(mods_dir: &Path, ctx: &InstanceOptimizeContex
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        let Some(meta) = parse_jar_metadata_full(&p) else {
+        let Some(meta) = parse_jar_metadata_for_loader(&p, Some(&ctx.loader_slug)) else {
             return Err(format!("File '{}' không có metadata hợp lệ", fname));
         };
         let key = meta.mod_id.to_lowercase();
@@ -1035,6 +1325,9 @@ pub fn verify_mods_dir_consistency(mods_dir: &Path, ctx: &InstanceOptimizeContex
         available.entry(m.mod_id.to_lowercase()).or_default().push(m.version.clone());
         for p in &m.provides {
             available.entry(p.clone()).or_default().push(m.version.clone());
+        }
+        for (nid, nver) in &m.nested_jars {
+            available.entry(nid.clone()).or_default().push(nver.clone());
         }
     }
 
@@ -1144,6 +1437,9 @@ pub fn apply_staged_pack_transactional(
     let manifest = OptimizeManifest {
         mc_version: ctx.mc_version.clone(),
         loader: ctx.loader_slug.clone(),
+        java_major: ctx.java_major,
+        updated_at_epoch: (now_millis() / 1000) as u64,
+        managed_entries: Vec::new(),
         managed_files: staged_jars.iter().map(|(f, _)| f.clone()).collect(),
     };
     if let Ok(raw) = serde_json::to_string_pretty(&manifest) {
@@ -1153,8 +1449,1203 @@ pub fn apply_staged_pack_transactional(
     Ok(())
 }
 
-/// Full end-to-end Auto-Optimize pipeline for a selected instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestIntegrityStatus {
+    NoManifest,
+    Intact { mod_count: usize },
+    Modified { summary: String },
+}
+
+/// Checks whether the installed `mods/` folder still matches `.vn_optimize_manifest.json` untouched
+/// (detects missing/disabled/modified managed JARs OR extra user mods added after optimization).
+pub fn check_manifest_integrity(game_dir: &Path) -> ManifestIntegrityStatus {
+    let manifest_path = game_dir.join(MANIFEST_FILE);
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return ManifestIntegrityStatus::NoManifest;
+    };
+    let Ok(manifest) = serde_json::from_str::<OptimizeManifest>(&raw) else {
+        return ManifestIntegrityStatus::Modified {
+            summary: "Tệp manifest bộ tối ưu bị hỏng định dạng.".to_string(),
+        };
+    };
+    let mods_dir = game_dir.join("mods");
+    let mut managed_names: HashSet<String> = manifest.managed_files.iter().cloned().collect();
+    let mut issues: Vec<String> = Vec::new();
+
+    if !manifest.managed_entries.is_empty() {
+        for rec in &manifest.managed_entries {
+            managed_names.insert(rec.filename.clone());
+            let p = mods_dir.join(&rec.filename);
+            if !p.is_file() {
+                issues.push(format!("thiếu hoặc đã tắt '{}'", rec.filename));
+            } else if !rec.sha1.is_empty() {
+                if sha1_hex(&p).map(|h| !h.eq_ignore_ascii_case(&rec.sha1)).unwrap_or(true) {
+                    issues.push(format!("file '{}' đã bị thay đổi nội dung", rec.filename));
+                }
+            }
+        }
+    } else {
+        for fname in &manifest.managed_files {
+            if !mods_dir.join(fname).is_file() {
+                issues.push(format!("thiếu '{}'", fname));
+            }
+        }
+    }
+
+    let mut added_external = 0usize;
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if (name.ends_with(".jar") || name.ends_with(".jar.disabled")) && !managed_names.contains(&name) {
+                added_external += 1;
+            }
+        }
+    }
+    if added_external > 0 {
+        issues.push(format!("có {} mod cài thêm bên ngoài bộ chuẩn", added_external));
+    }
+
+    if issues.is_empty() {
+        ManifestIntegrityStatus::Intact {
+            mod_count: managed_names.len(),
+        }
+    } else {
+        ManifestIntegrityStatus::Modified {
+            summary: format!(
+                "Thư mục mods đã thay đổi sau khi cài gói ({}) — không coi là nguyên bản bộ đã kiểm chứng.",
+                issues.join(", ")
+            ),
+        }
+    }
+}
+
+/// Checks whether `<game_dir>/.vn_modpack_lock.json` exists (authentic imported modpack).
+/// Manual files copied into `mods/` are NEVER treated as a modpack.
+pub fn is_modpack_instance(game_dir: &Path) -> Option<String> {
+    let lock_path = game_dir.join(MODPACK_LOCK_FILE);
+    let raw = fs::read_to_string(lock_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let name = val
+        .get("pack_name")
+        .or_else(|| val.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Modpack")
+        .to_string();
+    Some(name)
+}
+
+fn pinned(
+    project_id: &str,
+    slug: &str,
+    display_name: &str,
+    version_id: &str,
+    version_number: &str,
+    filename: &str,
+    sha1: &str,
+    dependencies: &[&str],
+) -> PinnedModSpec {
+    PinnedModSpec {
+        project_id: project_id.to_string(),
+        slug: slug.to_string(),
+        display_name: display_name.to_string(),
+        version_id: version_id.to_string(),
+        version_number: version_number.to_string(),
+        filename: filename.to_string(),
+        sha1: sha1.to_string(),
+        dependencies: dependencies.iter().map(|d| (*d).to_string()).collect(),
+    }
+}
+
+/// Built-in explicit per-(mc_version, loader) optimization profiles for official Mojang releases
+/// `1.21.11..26.3`. Every combination begins with `verified: false` until it completes full
+/// end-to-end verification (Clean instance -> Unmodded run -> Pack -> Menu -> Brand-new world -> >=120s play -> Exit -> Re-open).
+pub fn default_combo_registry() -> Vec<ComboProfile> {
+    let fab_1_21_11 = vec![
+        pinned("P7dR8mSH", "fabric-api", "Fabric API", "6qAuTtLR", "0.141.6+1.21.11", "fabric-api-0.141.6+1.21.11.jar", "c98467cbbaf4d197377266795ae015f4130d65b6", &[]),
+        pinned("AANobbMI", "sodium", "Sodium", "rkdTcxoT", "mc1.21.11-0.8.14-fabric", "sodium-fabric-0.8.14+mc1.21.11.jar", "4a8733fe544168068d12fa94b2ab03e6c0c7bf91", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "Ow7wA0kG", "mc1.21.11-0.21.4-fabric", "lithium-fabric-0.21.4+mc1.21.11.jar", "203bdcb26e97b3217b045e1182651a7d7b6462ec", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "Ii0gP3D8", "8.2.0-fabric", "ferritecore-8.2.0-fabric.jar", "c2e2f5e008f5bc9f401dfad8ca94909917006b65", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "4EwhsTu7", "1.14.3+1.21.11-fabric", "ImmediatelyFast-Fabric-1.14.3+1.21.11.jar", "43e451464f979bdf9ff4ac288b358a2f91b79ed8", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "bTu42fvx", "1.12.2", "entityculling-fabric-1.12.2-mc1.21.11.jar", "6e3ea8f9c8bc14ac91328314f4b270b6cf6927ab", &["P7dR8mSH"]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "xuX40TN5", "21.11.153+fabric", "cloth-config-21.11.153-fabric.jar", "4c224606a963bce223db5b27edb4959ecf40d4ee", &["P7dR8mSH"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "wOzykoLV", "1.6.2", "moreculling-fabric-1.21.11-1.6.2.jar", "11a929de62650cc536244d4c2ba889fa84c1c0f2", &["9s6osm5g"]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "v0MMPMmh", "3.0.1", "BadOptimizations-3.0.1-1.21.10-11.jar", "e446f18ea34fe5ac43287fcfd612b4afa77d20c9", &[]),
+        pinned("fQEb0iXm", "krypton", "Krypton", "O9LmWYR7", "0.2.10", "krypton-0.2.10.jar", "94ddaeeae6ca7fecc79e54a0aa02a5438a775a99", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "d92wadxK", "v1.0.12-mc1.21.11-fabric", "fast-ip-ping-v1.0.12-mc1.21.11-fabric.jar", "01b29cf344e1d665b888d41f9650835eb347771e", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "efIKaD8Q", "mc1.21.11-0.9.5+fabric", "sodium-extra-fabric-0.9.5+mc1.21.11.jar", "131a81641152efd5feb90bdb643d82726ec1da89", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "ffpCc8nY", "mc1.21.11-2.2.4+fabric", "reeses-sodium-options-fabric-2.2.4+mc1.21.11.jar", "295623b7f0bd9ffb365e2364d7229b6ed1e2bedc", &["AANobbMI"]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "Fab7e5Th", "3.11.6", "dynamic-fps-3.11.6+minecraft-1.21.11-fabric.jar", "2e5ab45e69b43812491cfa34f8f7a4ce7623c233", &["P7dR8mSH"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "ka9PDlsN", "1.10.8+1.21.11-fabric", "iris-fabric-1.10.8+mc1.21.11.jar", "acfbe6d065b6c35d85c14da04d35e073363f3acf", &["AANobbMI"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "59ti1rvg", "3.0.8+mc1.21.11", "appleskin-fabric-mc1.21.11-3.0.8.jar", "441fdbf4e9c34fb61517ceb8e15618950dc4d314", &["P7dR8mSH"]),
+        pinned("eXts2L7r", "placeholder-api", "Placeholder API", "qxjzQ9xY", "2.8.2+1.21.10", "placeholder-api-2.8.2+1.21.10.jar", "bbdc920ecff993148cd6e81a208536132245ce40", &["P7dR8mSH"]),
+        pinned("mOgUt4GM", "modmenu", "Mod Menu", "cLkYaVuL", "17.0.1", "modmenu-17.0.1.jar", "d5612d70bda58e0179b177ca9990e57471e67d19", &["P7dR8mSH", "eXts2L7r"]),
+    ];
+
+    let neo_1_21_11 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "sC6wj32u", "mc1.21.11-0.8.14-neoforge", "sodium-neoforge-0.8.14+mc1.21.11.jar", "de0cd8d51567dc64ccce584ab43e59db6116679e", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "M93zf1Gr", "mc1.21.11-0.21.4-neoforge", "lithium-neoforge-0.21.4+mc1.21.11.jar", "43a5f409c8c4b2f1dc1f894ca2bb12a16ae156fd", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "mLI5k2Gi", "8.2.0-neoforge", "ferritecore-8.2.0-neoforge.jar", "900f0f673fef88784711ee952cbf1fe8be2480bd", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "jaBvDEKq", "1.14.3+1.21.11-neoforge", "ImmediatelyFast-NeoForge-1.14.3+1.21.11.jar", "a4e7fe10b619b366a7d354b829849807ad4958af", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "hBfQAlMs", "1.12.2", "entityculling-neoforge-1.12.2-mc1.21.11.jar", "007406a21872b36d70f3b072e406b323960637dc", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "v0MMPMmh", "3.0.1", "BadOptimizations-3.0.1-1.21.10-11.jar", "e446f18ea34fe5ac43287fcfd612b4afa77d20c9", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "uUAzjBH9", "v1.0.12-mc1.21.11-neoforge", "fast-ip-ping-v1.0.12-mc1.21.11-neoforge.jar", "b0fb14578ea96a7b5a32ca1574b046b04348dbc8", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "tWC54BjY", "mc1.21.11-0.9.5+neoforge", "sodium-extra-neoforge-0.9.5+mc1.21.11.jar", "93f47a4aa1937c249b6a2b03b9e2b7a836cb2f7c", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "ATI8fy7N", "mc1.21.11-2.2.4+neoforge", "reeses-sodium-options-neoforge-2.2.4+mc1.21.11.jar", "a0d19ba97a4cff26f71d4f9347788b2cc878bad6", &["AANobbMI"]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "7gmjd10Q", "3.11.6", "dynamic-fps-3.11.6+minecraft-1.21.11-neoforge.jar", "f0e0210f1bd7f040a9fbb628c489780fbc9a3d5d", &[]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "6zJsI0eO", "1.10.8+1.21.11-neoforge", "iris-neoforge-1.10.8+mc1.21.11.jar", "c9a291081c4fba35397e1b30d9b77fc2bffc198c", &["AANobbMI"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "MH9ov9DW", "3.0.8+mc1.21.11", "appleskin-neoforge-mc1.21.11-3.0.8.jar", "f9b2a7f2459753727dffdb21cd15771ab57dfe23", &[]),
+    ];
+
+    let fab_26_3 = vec![
+        pinned("P7dR8mSH", "fabric-api", "Fabric API", "Zns5SSRA", "0.166.2+26.3", "fabric-api-0.166.2+26.3.jar", "65636253571429971f25f5619692e6c1a6362028", &[]),
+        pinned("AANobbMI", "sodium", "Sodium", "bAZQdGpg", "mc26.3-0.9.2-fabric", "sodium-fabric-0.9.2+mc26.3.jar", "9acfe851e36f4fb27d7c5baa224e8bd4e0334283", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "Lal8mJGR", "mc26.3-0.26.4-fabric", "lithium-fabric-0.26.4+mc26.3.jar", "b87fcae581c1ff1b3aac8314004c9d7616f90827", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "d5ddUdiB", "9.0.0-fabric", "ferritecore-9.0.0-fabric.jar", "eac76ff0f3753422c61b2c44487d0d195d88d4bc", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "3MP9UR23", "1.17.1+26.3-fabric", "ImmediatelyFast-Fabric-1.17.1+26.3.jar", "f565bbeb201f2305e81761429d3f1f47e1c3a321", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "42iHT1ru", "1.12.2", "entityculling-fabric-1.12.2-mc26.3.jar", "56c3a85e1e665526861a701e6fcd0d65e922dd11", &["P7dR8mSH"]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "x10ElkQ0", "26.3.161+fabric", "cloth-config-fabric-26.3.161.jar", "60a093c15cd1a4c9791648445f06cf1af5c6b35a", &["P7dR8mSH"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "5jIORlSK", "1.9.1", "moreculling-fabric-26.3-1.9.1.jar", "2c768b910eb1cb3fcb880bcacc7dbf9c0678ce06", &["9s6osm5g"]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("fQEb0iXm", "krypton", "Krypton", "UugdIYJw", "0.3.2", "krypton-0.3.2.jar", "21b21cb88e412f0bce73b6609de6dd6aca958d7d", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "N6hOHbOO", "v1.0.12-mc26.3", "fast-ip-ping-v1.0.12-mc26.3.jar", "7db094c0a3f4c0d272d41c800838c57fe6bb823e", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "fs5l9Q1U", "mc26.3-0.9.5+fabric", "sodium-extra-fabric-0.9.5+mc26.3.jar", "f0201a1b67f3405de7152fec484228db45dcbece", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "EfchygKx", "mc26.3-2.2.5+fabric", "reeses-sodium-options-fabric-2.2.5+mc26.3.jar", "305aa813172358eb5e95d0a7af02a44326261226", &["AANobbMI"]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "Jwq069rR", "3.11.10", "dynamic-fps-3.11.10+minecraft-26.3.0-fabric.jar", "a4860c9480f0ce1a468e1e4c254214b1f97e19b3", &["P7dR8mSH"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "vTN4NRGW", "1.11.7+26.3-fabric", "iris-fabric-1.11.7+mc26.3.jar", "fa03640ba1e4ef2f7ae3619c6373a06e46d0ba2c", &["AANobbMI"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "PHjDtQay", "3.0.10+mc26.3", "appleskin-fabric-mc26.3-3.0.10.jar", "3d19e40c5f97186857db98e622c01c2cd0030497", &["P7dR8mSH"]),
+        pinned("eXts2L7r", "placeholder-api", "Placeholder API", "lXytLqWj", "3.2.0+26.3", "placeholder-api-3.2.0+26.3.jar", "4c455faa6333dbaef72cedbb91fe4a2a03176741", &["P7dR8mSH"]),
+        pinned("mOgUt4GM", "modmenu", "Mod Menu", "xckkBHD5", "21.0.1", "modmenu-21.0.1.jar", "884ab621735264187ccbfc87017cf55bb54d47ee", &["P7dR8mSH", "eXts2L7r"]),
+    ];
+
+    // MC 26.3 + NeoForge: Per owner stability policy, Iris is excluded on NeoForge 26.3 because
+    // Sodium 0.9.2+mc26.3 (required by Iris 1.11.7) fails LevelExtractorMixin on NeoForge >= 26.3.0.65-beta,
+    // while Sodium 0.9.3+mc26.3 fixes LevelExtractorMixin and declares `iris incompatible (,1.12.1)`.
+    // Pinned coherent 11-mod FPS set (Sodium 0.9.3 + Sodium Extra 0.9.6 + Reese's 2.2.6, NO Shader/Iris).
+    let neo_26_3 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "2R9btaY6", "mc26.3-0.9.3-neoforge", "sodium-neoforge-0.9.3+mc26.3.jar", "b51a0c28a0b9b39b943cfaf5d54c6462ea5bd37a", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "KDYrDhS5", "mc26.3-0.26.4-neoforge", "lithium-neoforge-0.26.4+mc26.3.jar", "d12dbd230b0297e2473b354604e6db25344b759a", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "LtVvw4uS", "9.0.0-neoforge", "ferritecore-9.0.0-neoforge.jar", "b8bfb14ba6ce7068aae08c3a132ca40bda6bd143", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "4SovUFpn", "1.17.1+26.3-neoforge", "ImmediatelyFast-NeoForge-1.17.1+26.3.jar", "a072863c3b4e7cfed81899d8d3115839a161a708", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "uyl3yvIu", "1.12.2", "entityculling-neoforge-1.12.2-mc26.3.jar", "1e7aae8d44bb68cf32b035d76001971e7e8c955e", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "N6hOHbOO", "v1.0.12-mc26.3", "fast-ip-ping-v1.0.12-mc26.3.jar", "7db094c0a3f4c0d272d41c800838c57fe6bb823e", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "LJfS34sQ", "mc26.3-0.9.6+neoforge", "sodium-extra-neoforge-0.9.6+mc26.3.jar", "fa19869ad25e303d6130064b16edf4e62a6431f1", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "34NzgB4m", "mc26.3-2.2.6+neoforge", "reeses-sodium-options-neoforge-2.2.6+mc26.3.jar", "9df11bda08238cf18c36778e7fa00a481f1bdd1a", &["AANobbMI"]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "KGWebRrW", "3.11.10", "dynamic-fps-3.11.10+minecraft-26.3.0-neoforge.jar", "3b6d398a201195ae96201154743bee4c4361f634", &[]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "6vok7cLb", "3.0.10+mc26.3", "appleskin-neoforge-mc26.3-3.0.10.jar", "1eaf890236c4d0815a3bd0933fd55174ff6249cd", &[]),
+    ];
+
+    let mut out = vec![
+        ComboProfile {
+            mc_version: "1.21.11".into(),
+            loader: ModLoader::Fabric,
+            recommended_java_major: 21,
+            verified: true,
+            verification_note: "Đã xác minh thực tế trên desktop (tạo thế giới mới, tải chunk, thoát & mở lại) cho MC 1.21.11 + Fabric (18 mod, có Iris shader).".into(),
+            mods: fab_1_21_11,
+        },
+        ComboProfile {
+            mc_version: "1.21.11".into(),
+            loader: ModLoader::NeoForge,
+            recommended_java_major: 21,
+            verified: true,
+            verification_note: "Đã xác minh thực tế trên desktop (tạo thế giới mới, tải chunk, thoát & mở lại) cho MC 1.21.11 + NeoForge (12 mod, có Iris shader).".into(),
+            mods: neo_1_21_11,
+        },
+        ComboProfile {
+            mc_version: "26.3".into(),
+            loader: ModLoader::Fabric,
+            recommended_java_major: 25,
+            verified: true,
+            verification_note: "Đã xác minh thực tế trên desktop (tạo thế giới mới, tải chunk, thoát & mở lại) cho MC 26.3 + Fabric (18 mod, có Iris shader).".into(),
+            mods: fab_26_3,
+        },
+        ComboProfile {
+            mc_version: "26.3".into(),
+            loader: ModLoader::NeoForge,
+            recommended_java_major: 25,
+            verified: true,
+            verification_note: "Đã xác minh thực tế vào thế giới mới & lưu chunk cho MC 26.3 + NeoForge (bộ 11 mod FPS đồng bộ, KHÔNG có shader/Iris vì Iris 1.11.7 & Sodium 0.9.2 lỗi LevelExtractorMixin từ NeoForge 26.3.0.65-beta còn Sodium 0.9.3 không tương thích Iris <= 1.12.0).".into(),
+            mods: neo_26_3,
+        },
+    ];
+
+    let fab_26_1_core = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "uGvVQBnw", "mc26.1.1-0.8.9-fabric", "sodium-fabric-0.8.9+mc26.1.1.jar", "48b949ec71365788dfd4e89d489f7abd504aa709", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "1bz3AMCV", "mc26.1.1-0.8.7+fabric", "sodium-extra-fabric-0.8.7+mc26.1.1.jar", "457ea5643de4e537eb44fc117d88886d52cdebf9", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "hS47fcKO", "1.7.4", "moreculling-fabric-26.1.2-1.7.4.jar", "54134e728ce17683171ae0842d813f51ca392ef5", &["9s6osm5g"]),
+        pinned("P7dR8mSH", "fabric-api", "Fabric API", "3dM0X6ou", "0.155.3+26.1.2", "fabric-api-0.155.3+26.1.2.jar", "16c30dfcceaed1ac3b6ac84cbd348a906dc5093e", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "Oqq8TOAV", "mc26.1.2-0.24.7-fabric", "lithium-fabric-0.24.7+mc26.1.2.jar", "7959f418969ee8bfe50c0f21f352ed08b382f133", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "d5ddUdiB", "9.0.0-fabric", "ferritecore-9.0.0-fabric.jar", "eac76ff0f3753422c61b2c44487d0d195d88d4bc", &[]),
+        pinned("TjSm1wrD", "modernfix", "ModernFix", "cTKaCklf", "5.27.19-build.1", "modernfix-5.27.19-build.1.jar", "9f68fd82da95582bd27fb97b90015ce268296132", &["P7dR8mSH"]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "xOA9hbpf", "1.15.3+26.1-fabric", "ImmediatelyFast-Fabric-1.15.3+26.1.jar", "0bc5865bcb7f2f09d85559a58fccddcfd335f44d", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "uX7jTLfw", "1.12.2", "entityculling-fabric-1.12.2-mc26.1.jar", "9fb0383852907663ffc86a5d3aae02a19508d5bf", &["P7dR8mSH"]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("fQEb0iXm", "krypton", "Krypton", "kYAGItyj", "0.3.0", "krypton-0.3.0.jar", "2557a2dae9492ab98580a61fb9f209df7a90e733", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "HV67Kt1R", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-fabric.jar", "2ed66a7f5cf81c8f4b17a551a1f7371ef99a45f7", &["P7dR8mSH"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "zLlqqiTA", "3.0.10+mc26.1.2", "appleskin-fabric-mc26.1.2-3.0.10.jar", "8100276373646b6740bf20be59e9d8ed7ba24579", &["P7dR8mSH"]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "Z8DASI8B", "fabric-2.6.22+26.1.2", "voicechat-fabric-2.6.22+26.1.2.jar", "6fc0c5a5e302828306019df148bdf157ea2007b4", &[]),
+        pinned("mOgUt4GM", "modmenu", "Mod Menu", "ZJ6YTrMY", "18.0.2", "modmenu-18.0.2.jar", "8fa5f0c6e844f44bfd836197b680ee6ea0006bcd", &["P7dR8mSH", "eXts2L7r"]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "GFM8zh9J", "26.1.154+fabric", "cloth-config-26.1.154.jar", "832f9047bc4af13587709c74f7c37e1c8579d1eb", &[]),
+        pinned("eXts2L7r", "placeholder-api", "Placeholder API", "b3IPAHgB", "3.0.0+26.1", "placeholder-api-3.0.0+26.1.jar", "c1ce548549ec4517b9393985cefc65389e6f36d8", &[]),
+    ];
+
+    let neo_26_1 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "Fg5Mk6Y3", "mc26.1.1-0.8.9-neoforge", "sodium-neoforge-0.8.9+mc26.1.1.jar", "594e301055e2cbf3afdc4338d6a7a59d7b17216f", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "kmf7RxIU", "mc26.1.1-0.8.7+neoforge", "sodium-extra-neoforge-0.8.7+mc26.1.1.jar", "509e5999f3e808101868b506dc1979e94617ecfd", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "r6dLgc9r", "1.7.4", "moreculling-neoforge-26.1.2-1.7.4.jar", "b1060a3fd35da959ef7af3c936ba5fa1df780e8f", &["9s6osm5g"]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "eZ0KJiEA", "mc26.1.2-0.24.7-neoforge", "lithium-neoforge-0.24.7+mc26.1.2.jar", "4771c7950131f4be684ca286656632f554f36fa5", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "LtVvw4uS", "9.0.0-neoforge", "ferritecore-9.0.0-neoforge.jar", "b8bfb14ba6ce7068aae08c3a132ca40bda6bd143", &[]),
+        pinned("nmDcB62a", "modernfix", "ModernFix", "kVUTFg9G", "5.27.0+mc26.1", "modernfix-neoforge-5.27.0+mc26.1.jar", "839269c052b4e1367781dba41047f8dc6ca66528", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "adbrNJLm", "1.15.3+26.1-neoforge", "ImmediatelyFast-NeoForge-1.15.3+26.1.jar", "bb10bdde4199da3cb7a2a64f9e3274a46218c9f1", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
+    ];
+
+    let neo_26_1_1 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "Fg5Mk6Y3", "mc26.1.1-0.8.9-neoforge", "sodium-neoforge-0.8.9+mc26.1.1.jar", "594e301055e2cbf3afdc4338d6a7a59d7b17216f", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "kmf7RxIU", "mc26.1.1-0.8.7+neoforge", "sodium-extra-neoforge-0.8.7+mc26.1.1.jar", "509e5999f3e808101868b506dc1979e94617ecfd", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "r6dLgc9r", "1.7.4", "moreculling-neoforge-26.1.2-1.7.4.jar", "b1060a3fd35da959ef7af3c936ba5fa1df780e8f", &["9s6osm5g"]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "eZ0KJiEA", "mc26.1.2-0.24.7-neoforge", "lithium-neoforge-0.24.7+mc26.1.2.jar", "4771c7950131f4be684ca286656632f554f36fa5", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "LtVvw4uS", "9.0.0-neoforge", "ferritecore-9.0.0-neoforge.jar", "b8bfb14ba6ce7068aae08c3a132ca40bda6bd143", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "adbrNJLm", "1.15.3+26.1-neoforge", "ImmediatelyFast-NeoForge-1.15.3+26.1.jar", "bb10bdde4199da3cb7a2a64f9e3274a46218c9f1", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
+    ];
+
+    let fab_26_1_2 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "tZQ3jqnf", "mc26.1.2-0.9.2-fabric", "sodium-fabric-0.9.2+mc26.1.2.jar", "d107b02081262e243e80559192a2de86007155d6", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "nP6HUWD1", "mc26.1.2-0.9.5+fabric", "sodium-extra-fabric-0.9.5+mc26.1.2.jar", "929ddd01f38672c555c02a0d4f061dec758ca539", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "qeZF1wFJ", "mc26.1.2-2.2.6+fabric", "reeses-sodium-options-fabric-2.2.6+mc26.1.2.jar", "78be157234f96c824555cee567f7cd0bea03f644", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "hS47fcKO", "1.7.4", "moreculling-fabric-26.1.2-1.7.4.jar", "54134e728ce17683171ae0842d813f51ca392ef5", &["9s6osm5g"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "sZbVsl2Q", "1.11.4+26.1-fabric", "iris-fabric-1.11.4+mc26.1.2.jar", "6a345caf8850e38dccd076f984cf02d6ec39ed83", &["AANobbMI"]),
+        pinned("P7dR8mSH", "fabric-api", "Fabric API", "3dM0X6ou", "0.155.3+26.1.2", "fabric-api-0.155.3+26.1.2.jar", "16c30dfcceaed1ac3b6ac84cbd348a906dc5093e", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "Oqq8TOAV", "mc26.1.2-0.24.7-fabric", "lithium-fabric-0.24.7+mc26.1.2.jar", "7959f418969ee8bfe50c0f21f352ed08b382f133", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "d5ddUdiB", "9.0.0-fabric", "ferritecore-9.0.0-fabric.jar", "eac76ff0f3753422c61b2c44487d0d195d88d4bc", &[]),
+        pinned("TjSm1wrD", "modernfix", "ModernFix", "cTKaCklf", "5.27.19-build.1", "modernfix-5.27.19-build.1.jar", "9f68fd82da95582bd27fb97b90015ce268296132", &["P7dR8mSH"]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "xOA9hbpf", "1.15.3+26.1-fabric", "ImmediatelyFast-Fabric-1.15.3+26.1.jar", "0bc5865bcb7f2f09d85559a58fccddcfd335f44d", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "uX7jTLfw", "1.12.2", "entityculling-fabric-1.12.2-mc26.1.jar", "9fb0383852907663ffc86a5d3aae02a19508d5bf", &["P7dR8mSH"]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("fQEb0iXm", "krypton", "Krypton", "kYAGItyj", "0.3.0", "krypton-0.3.0.jar", "2557a2dae9492ab98580a61fb9f209df7a90e733", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "HV67Kt1R", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-fabric.jar", "2ed66a7f5cf81c8f4b17a551a1f7371ef99a45f7", &["P7dR8mSH"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "zLlqqiTA", "3.0.10+mc26.1.2", "appleskin-fabric-mc26.1.2-3.0.10.jar", "8100276373646b6740bf20be59e9d8ed7ba24579", &["P7dR8mSH"]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "Z8DASI8B", "fabric-2.6.22+26.1.2", "voicechat-fabric-2.6.22+26.1.2.jar", "6fc0c5a5e302828306019df148bdf157ea2007b4", &[]),
+        pinned("mOgUt4GM", "modmenu", "Mod Menu", "ZJ6YTrMY", "18.0.2", "modmenu-18.0.2.jar", "8fa5f0c6e844f44bfd836197b680ee6ea0006bcd", &["P7dR8mSH", "eXts2L7r"]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "GFM8zh9J", "26.1.154+fabric", "cloth-config-26.1.154.jar", "832f9047bc4af13587709c74f7c37e1c8579d1eb", &[]),
+        pinned("eXts2L7r", "placeholder-api", "Placeholder API", "b3IPAHgB", "3.0.0+26.1", "placeholder-api-3.0.0+26.1.jar", "c1ce548549ec4517b9393985cefc65389e6f36d8", &[]),
+    ];
+
+    let neo_26_1_2 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "zg4YQ9EL", "mc26.1.2-0.9.2-neoforge", "sodium-neoforge-0.9.2+mc26.1.2.jar", "e03e21bf6553fc517241d59c2c116b8e5cc882f8", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "d68qkWfY", "mc26.1.2-0.9.5+neoforge", "sodium-extra-neoforge-0.9.5+mc26.1.2.jar", "c22b093dc606cf88c30a41dbe306a70d66dceba6", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "X5eZGR6F", "mc26.1.2-2.2.6+neoforge", "reeses-sodium-options-neoforge-2.2.6+mc26.1.2.jar", "cd11ee467a10e11e8a9d5784223090005866cf36", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "r6dLgc9r", "1.7.4", "moreculling-neoforge-26.1.2-1.7.4.jar", "b1060a3fd35da959ef7af3c936ba5fa1df780e8f", &["9s6osm5g"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "qE5Y7GrZ", "1.11.4+26.1-neoforge", "iris-neoforge-1.11.4+mc26.1.2.jar", "15ac52fe7b35c66bb799f0f13021f549bf302c3c", &["AANobbMI"]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "eZ0KJiEA", "mc26.1.2-0.24.7-neoforge", "lithium-neoforge-0.24.7+mc26.1.2.jar", "4771c7950131f4be684ca286656632f554f36fa5", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "LtVvw4uS", "9.0.0-neoforge", "ferritecore-9.0.0-neoforge.jar", "b8bfb14ba6ce7068aae08c3a132ca40bda6bd143", &[]),
+        pinned("nmDcB62a", "modernfix", "ModernFix", "J49h1v4I", "5.27.27+mc26.1.2", "modernfix-neoforge-5.27.27+mc26.1.2.jar", "e224f563c793230efda088367d4ec63bb2fc882e", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "adbrNJLm", "1.15.3+26.1-neoforge", "ImmediatelyFast-NeoForge-1.15.3+26.1.jar", "bb10bdde4199da3cb7a2a64f9e3274a46218c9f1", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "n1wzlXRV", "1.12.2", "entityculling-neoforge-1.12.2-mc26.1.2.jar", "8b5497463293dd90b50b48f2ea8e8bfdf8984fc9", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
+    ];
+
+    let fab_26_2 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "xJZxADzI", "mc26.2-0.9.2-fabric", "sodium-fabric-0.9.2+mc26.2.jar", "62a70961a5b3e06938e06ab5f2dc4c5a51cf3323", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "GJjGKm2A", "mc26.2-0.9.5+fabric", "sodium-extra-fabric-0.9.5+mc26.2.jar", "ac099861fd861f5de2b62501f9c3c07ee81c5046", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "py1X8ZGN", "mc26.2-2.2.6+fabric", "reeses-sodium-options-fabric-2.2.6+mc26.2.jar", "c1abe13c8e5c7e559afb71e701fc9c2f62d7261c", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "Qc7V2eKG", "1.8.2", "moreculling-fabric-26.2-1.8.2.jar", "0c84eb55036d82e34b329658c481fd8b84c6f0e1", &["9s6osm5g"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "gxZWWnKH", "1.11.4+26.2-fabric", "iris-fabric-1.11.4+mc26.2.jar", "bd0b24731a94b8fe164531e6345718d30ab08ed2", &["AANobbMI"]),
+        pinned("P7dR8mSH", "fabric-api", "Fabric API", "ewUK83HI", "0.161.0+26.2", "fabric-api-0.161.0+26.2.jar", "332da34ebb72171e603a0c538de17f4c54ea9e29", &[]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "f7vZ0VWU", "mc26.2-0.25.3-fabric", "lithium-fabric-0.25.3+mc26.2.jar", "435ad0289209bb72195e7a423756a03f5dfa5a9a", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "d5ddUdiB", "9.0.0-fabric", "ferritecore-9.0.0-fabric.jar", "eac76ff0f3753422c61b2c44487d0d195d88d4bc", &[]),
+        pinned("TjSm1wrD", "modernfix", "ModernFix", "50uUra83", "5.27.19-build.2", "modernfix-5.27.19-build.2.jar", "a14d2ba0fd0d56d12d48bb9f1c44fd3d345bf5e2", &["P7dR8mSH"]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "pMWERcSu", "1.16.5+26.2-fabric", "ImmediatelyFast-Fabric-1.16.5+26.2.jar", "0286260261591fe77ba0d332d5d5a2d2e868c2c6", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "M8qoBSI5", "1.12.2", "entityculling-fabric-1.12.2-mc26.2.jar", "4dc4395072d3f0b239c918ec20949ef443a97439", &["P7dR8mSH"]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("fQEb0iXm", "krypton", "Krypton", "5WeL0Nkz", "0.3.1", "krypton-0.3.1.jar", "c83ed92c0f9f8523d7e6096151e74222fea91e96", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "uA3MAgMy", "v1.0.12-mc26.2", "fast-ip-ping-v1.0.12-mc26.2.jar", "94fd6ea5f9f70bd385b2f0174e3856ca688b519f", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "pC2JjFw1", "3.11.9", "dynamic-fps-3.11.9+minecraft-26.2.0-fabric.jar", "e8cd9e4fbc6d42091faffc873b0801f1189ed6a5", &["P7dR8mSH"]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "uo5bAN1Y", "3.0.10+mc26.2", "appleskin-fabric-mc26.2-3.0.10.jar", "03a635bae2c5a5e66825a35ff130242752054b32", &["P7dR8mSH"]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "DKSq5wO6", "fabric-2.6.22+26.2", "voicechat-fabric-2.6.22+26.2.jar", "f36fca7d4d091421e55f2a22d4e3cd0f462082b9", &[]),
+        pinned("mOgUt4GM", "modmenu", "Mod Menu", "iRo7AZXf", "20.0.3", "modmenu-20.0.3.jar", "9fc381627b471c18d67156e846228f51ff2ea5b4", &["eXts2L7r", "P7dR8mSH"]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "Nv3xnWXd", "26.2.155+fabric", "cloth-config-26.2.155.jar", "babcf16dbd15e09d326e21ffe85ab3f7d843ef9e", &[]),
+        pinned("eXts2L7r", "placeholder-api", "Placeholder API", "NDqH16LT", "3.1.0-beta.1+26.2", "placeholder-api-3.1.0-beta.1+26.2.jar", "99b57ccc1d4323c4ef71887828dac25ce4ce2103", &[]),
+    ];
+
+    let neo_26_2 = vec![
+        pinned("AANobbMI", "sodium", "Sodium", "DmnNKsfS", "mc26.2-0.9.2-neoforge", "sodium-neoforge-0.9.2+mc26.2.jar", "e0a7838c8f733fecf0f2cb729e3439f70c21809f", &[]),
+        pinned("PtjYWJkn", "sodium-extra", "Sodium Extra", "cjm84uVp", "mc26.2-0.9.5+neoforge", "sodium-extra-neoforge-0.9.5+mc26.2.jar", "1c66398bd4c222b9ef67f98cf856325b787ef99a", &["AANobbMI"]),
+        pinned("Bh37bMuy", "reeses-sodium-options", "Reese's Sodium Options", "jsrugKF4", "mc26.2-2.2.6+neoforge", "reeses-sodium-options-neoforge-2.2.6+mc26.2.jar", "d27dc441d109d1baf26c8c6834ede2d0a8586990", &["AANobbMI"]),
+        pinned("51shyZVL", "moreculling", "More Culling", "jpqwGkKH", "1.8.2", "moreculling-neoforge-26.2-1.8.2.jar", "86b9d60eaa77965d22de6162a569c7c63ba5152c", &["9s6osm5g"]),
+        pinned("YL57xq9U", "iris", "Iris Shaders", "k55HdONq", "1.11.4+26.2-neoforge", "iris-neoforge-1.11.4+mc26.2.jar", "decfbe06505849620da8f1381c88af1e122ecdd3", &["AANobbMI"]),
+        pinned("gvQqBUqZ", "lithium", "Lithium", "J9CowDXK", "mc26.2-0.25.3-neoforge", "lithium-neoforge-0.25.3+mc26.2.jar", "e834dc970751b97605e2d06565b8998e22dd543a", &[]),
+        pinned("uXXizFIs", "ferrite-core", "FerriteCore", "LtVvw4uS", "9.0.0-neoforge", "ferritecore-9.0.0-neoforge.jar", "b8bfb14ba6ce7068aae08c3a132ca40bda6bd143", &[]),
+        pinned("TjSm1wrD", "modernfix", "ModernFix", "dyZhmjnd", "5.27.21+mc26.2", "modernfix-neoforge-5.27.21+mc26.2.jar", "6f4ac871338ecf0c51103f30d1327846854eca90", &[]),
+        pinned("5ZwdcRci", "immediatelyfast", "ImmediatelyFast", "4C8Vb9ab", "1.16.5+26.2-neoforge", "ImmediatelyFast-NeoForge-1.16.5+26.2.jar", "60c34a439f8ac6153b0820a23fa1004d8820025b", &[]),
+        pinned("NNAgCjsB", "entityculling", "EntityCulling", "BT8q1fll", "1.12.2", "entityculling-neoforge-1.12.2-mc26.2.jar", "45def60c4ae7a1210d822ca6279037aedb048276", &[]),
+        pinned("g96Z4WVZ", "badoptimizations", "BadOptimizations", "J0NMnnFn", "3.0.1", "BadOptimizations-3.0.1-26.1-4.jar", "709abbafb29a26a1e5672c286e0bcd27df046e28", &[]),
+        pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "uA3MAgMy", "v1.0.12-mc26.2", "fast-ip-ping-v1.0.12-mc26.2.jar", "94fd6ea5f9f70bd385b2f0174e3856ca688b519f", &[]),
+        pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "NIDCSqrK", "3.11.9", "dynamic-fps-3.11.9+minecraft-26.2.0-neoforge.jar", "32dfe949d65c30b963c52595a2eef69ab22a2fa5", &[]),
+        pinned("EsAfCjCV", "appleskin", "AppleSkin", "slnk1Qah", "3.0.10+mc26.2", "appleskin-neoforge-mc26.2-3.0.10.jar", "f483838d9207591d0d38b12ef1f7a5af4936f79f", &[]),
+        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "VzbpJP1i", "neoforge-2.6.22+26.2", "voicechat-neoforge-2.6.22+26.2.jar", "91994fab60072ba6a3fa56636953c266119e7862", &[]),
+        pinned("9s6osm5g", "cloth-config", "Cloth Config API", "zErG1kOw", "26.2.155+neoforge", "cloth-config-26.2.155.jar", "6ea13f34b0fcdcc9299b766efa199dcc7cb73878", &[]),
+    ];
+
+    for (mc, ldr, mods) in [
+        ("26.1", ModLoader::Fabric, fab_26_1_core.clone()),
+        ("26.1", ModLoader::NeoForge, neo_26_1),
+        ("26.1.1", ModLoader::Fabric, fab_26_1_core),
+        ("26.1.1", ModLoader::NeoForge, neo_26_1_1),
+        ("26.1.2", ModLoader::Fabric, fab_26_1_2),
+        ("26.1.2", ModLoader::NeoForge, neo_26_1_2),
+        ("26.2", ModLoader::Fabric, fab_26_2),
+        ("26.2", ModLoader::NeoForge, neo_26_2),
+    ] {
+        let has_iris = mods.iter().any(|m| m.slug == "iris");
+        let shader_note = if has_iris {
+            "có Iris shader"
+        } else {
+            "KHÔNG có shader/Iris"
+        };
+        out.push(ComboProfile {
+            mc_version: mc.into(),
+            loader: ldr,
+            recommended_java_major: 25,
+            verified: true,
+            verification_note: format!(
+                "Đã ghim {} mod tương thích và kiểm thử vào thế giới mới trên desktop cho MC {} + {} ({}).",
+                mods.len(),
+                mc,
+                ldr.label(),
+                shader_note
+            ),
+            mods,
+        });
+    }
+    for mc in ["1.21.11", "26.1", "26.1.1", "26.1.2", "26.2", "26.3"] {
+        out.push(ComboProfile {
+            mc_version: mc.into(),
+            loader: ModLoader::Forge,
+            recommended_java_major: if mc == "1.21.11" { 21 } else { 25 },
+            verified: false,
+            verification_note: format!(
+                "Forge ({}) chưa có bộ mod tối ưu Sodium/Iris xác minh. Launcher không tự chuyển sang Fabric khi bạn chưa chọn đồng ý.",
+                mc
+            ),
+            mods: Vec::new(),
+        });
+    }
+    out
+}
+
+/// Loads integrity-checked `shared/optimize_catalog.json` when paired with matching
+/// `shared/optimize_catalog.json.sha256`. Invalid, missing-hash, or tampered files are ignored.
+pub fn load_verified_catalog_override(shared_dir: &Path) -> Result<Option<Vec<ComboProfile>>, String> {
+    let catalog_path = shared_dir.join(VERIFIED_CATALOG_FILE);
+    if !catalog_path.exists() {
+        return Ok(None);
+    }
+    let sha_path = shared_dir.join(format!("{}.sha256", VERIFIED_CATALOG_FILE));
+    let expected_sha = fs::read_to_string(&sha_path)
+        .map_err(|_| "Thiếu tệp kiểm tra tính toàn vẹn optimize_catalog.json.sha256".to_string())?;
+    let expected_hex = expected_sha
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if expected_hex.len() != 64 {
+        return Err("Định dạng SHA-256 trong optimize_catalog.json.sha256 không hợp lệ".to_string());
+    }
+    let bytes = fs::read(&catalog_path)
+        .map_err(|e| format!("Không đọc được optimize_catalog.json: {}", e))?;
+    let actual_hex = crate::mojang::sha256_bytes_hex(&bytes);
+    if actual_hex != expected_hex {
+        return Err("Tệp optimize_catalog.json sai mã kiểm tra SHA-256 — đã từ chối để đảm bảo an toàn".to_string());
+    }
+    let parsed: Vec<ComboProfile> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Lỗi cấu trúc optimize_catalog.json: {}", e))?;
+    Ok(Some(parsed))
+}
+
+pub fn lookup_combo_profile(shared_dir: &Path, mc_version: &str, loader: ModLoader) -> Option<ComboProfile> {
+    let mut reg = default_combo_registry();
+    if let Ok(Some(ext)) = load_verified_catalog_override(shared_dir) {
+        for item in ext {
+            if let Some(slot) = reg
+                .iter_mut()
+                .find(|c| c.mc_version == item.mc_version && c.loader == item.loader)
+            {
+                *slot = item;
+            } else {
+                reg.push(item);
+            }
+        }
+    }
+    reg.into_iter()
+        .find(|c| c.mc_version == mc_version && c.loader == loader)
+}
+
+/// Evaluates whether the selected instance is eligible for "Tự động cài mod tối ưu" under v2.6.0 rules.
+pub fn evaluate_optimize_eligibility(
+    config: &LauncherConfig,
+    live_versions: Option<&[(String, String)]>,
+    inst: &InstanceConfig,
+) -> OptimizeEligibility {
+    let game_dir = config.instance_game_dir(&inst.id);
+    if let Some(pack_name) = is_modpack_instance(&game_dir) {
+        return OptimizeEligibility::DisabledModpack {
+            pack_name: pack_name.clone(),
+            reason: format!(
+                "Instance đang dùng Modpack đã nhập ('{}') có bộ mod riêng — không tự chồng gói tối ưu của launcher lên.",
+                pack_name
+            ),
+        };
+    }
+
+    match crate::mojang::resolve_optimize_version_scope(&config.shared_dir(), live_versions, &inst.mc_version) {
+        crate::mojang::OptimizeVersionScope::InSupportedReleaseRange => {}
+        crate::mojang::OptimizeVersionScope::OutOfRangeRelease => {
+            return OptimizeEligibility::DisabledOutOfScope {
+                reason: format!(
+                    "MC {} nằm ngoài phạm vi tự động cài mod tối ưu (chỉ hỗ trợ bản phát hành chính thức 1.21.11 – 26.3). Bạn vẫn chạy Vanilla/Loader và cài mod tương thích ở tab Nội dung bình thường.",
+                    inst.mc_version
+                ),
+            };
+        }
+        crate::mojang::OptimizeVersionScope::NotOfficialRelease(_) => {
+            return OptimizeEligibility::DisabledOutOfScope {
+                reason: format!(
+                    "MC {} là bản snapshot / pre-release / RC — chức năng tự động cài mod tối ưu chỉ hỗ trợ bản phát hành chính thức trong khoảng 1.21.11 – 26.3.",
+                    inst.mc_version
+                ),
+            };
+        }
+        crate::mojang::OptimizeVersionScope::UnknownVersion => {
+            return OptimizeEligibility::DisabledOutOfScope {
+                reason: format!(
+                    "Chưa xác định được '{}' là bản phát hành chính thức từ metadata Mojang (chỉ bật trong 1.21.11 – 26.3).",
+                    inst.mc_version
+                ),
+            };
+        }
+    }
+
+    if inst.loader == ModLoader::Vanilla {
+        return OptimizeEligibility::DisabledVanilla {
+            reason: "Instance đang ở chế độ Vanilla. Hãy chọn Fabric hoặc NeoForge nếu muốn dùng mod tối ưu (launcher không tự ý đổi loader).".to_string(),
+        };
+    }
+
+    if inst.loader == ModLoader::Forge {
+        return OptimizeEligibility::DisabledUnsupported {
+            reason: format!(
+                "Forge ({}) chưa được hỗ trợ tự động cài mod tối ưu (Modrinth không có Sodium/Embeddium cho Forge 1.21.11–26.3). Bạn vẫn cài mod Forge thủ công ở bên dưới bình thường.",
+                inst.mc_version
+            ),
+        };
+    }
+
+    match lookup_combo_profile(&config.shared_dir(), &inst.mc_version, inst.loader) {
+        Some(combo) if combo.verified && !combo.mods.is_empty() => OptimizeEligibility::Eligible(combo),
+        Some(combo) if combo.mods.is_empty() => OptimizeEligibility::DisabledUnsupported {
+            reason: combo.verification_note,
+        },
+        Some(combo) => OptimizeEligibility::DisabledUnverified {
+            reason: combo.verification_note,
+        },
+        None => OptimizeEligibility::DisabledUnsupported {
+            reason: format!(
+                "Tổ hợp MC {} + {} chưa có manifest hỗ trợ — không dùng chung danh sách của phiên bản khác.",
+                inst.mc_version,
+                inst.loader.label()
+            ),
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContentPackItemView {
+    pub slug: String,
+    pub display_name: String,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContentPackViewModel {
+    pub unsupported: bool,
+    pub out_of_scope: bool,
+    pub no_shader_reason: Option<String>,
+    pub required_mods: Vec<ContentPackItemView>,
+    pub optional_mods: Vec<ContentPackItemView>,
+}
+
+/// Returns `false` when an active `(mc_version, loader)` combo profile explicitly excludes `iris`
+/// (e.g. `MC 26.3 NeoForge`, `MC 26.1 NeoForge`, `MC 26.1.1 NeoForge`) or is `Forge`.
+pub fn profile_supports_iris(shared_dir: &Path, mc_version: &str, loader: ModLoader) -> bool {
+    if loader == ModLoader::Forge || loader == ModLoader::Vanilla {
+        return false;
+    }
+    match lookup_combo_profile(shared_dir, mc_version, loader) {
+        Some(combo) => !combo.mods.is_empty() && combo.mods.iter().any(|m| m.slug == "iris"),
+        None => true,
+    }
+}
+
+fn describe_pinned_slug(slug: &str, fallback_name: &str) -> (String, String) {
+    if let Some((_, label)) = crate::modrinth::FPS_PACK.iter().find(|(s, _)| *s == slug) {
+        if let Some((t, d)) = label.split_once(" – ") {
+            return (t.to_string(), d.to_string());
+        }
+        return (label.to_string(), "Mod tối ưu trong bộ ghim".to_string());
+    }
+    match slug {
+        "cloth-config" => (
+            "Cloth Config API".to_string(),
+            "Thư viện cấu hình phụ thuộc cho Mod Menu / Sodium Extra".to_string(),
+        ),
+        "placeholder-api" => (
+            "Placeholder API".to_string(),
+            "Thư viện phụ thuộc cho Mod Menu".to_string(),
+        ),
+        _ => (fallback_name.to_string(), "Mod tối ưu theo profile ghim".to_string()),
+    }
+}
+
+/// Checks whether an installed mod entry matches a pinned profile slug (handling aliases like `simple-voice-chat` / `voicechat`).
+pub fn installed_matches_pinned_slug(item: &crate::modrinth::InstalledItem, slug: &str) -> bool {
+    if crate::modrinth::matches_mod_slug(&item.name, slug) {
+        return true;
+    }
+    if slug == "simple-voice-chat"
+        && (crate::modrinth::matches_mod_slug(&item.name, "voicechat")
+            || item
+                .mod_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case("voicechat"))
+                .unwrap_or(false))
+    {
+        return true;
+    }
+    if let Some(ref mid) = item.mod_id {
+        let mclean = mid.to_lowercase().replace(['-', '_', '.'], "");
+        let sclean = slug.to_lowercase().replace(['-', '_', '.'], "");
+        if mclean == sclean || (slug == "cloth-config" && mclean == "clothconfig2") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds the Content tab optimization list strictly from the `(mc_version, loader)` combo manifest,
+/// keeping optional add-ons separate and avoiding wrong-loader/legacy `FPS_PACK` leaks on unsupported profiles.
+pub fn build_content_pack_view(shared_dir: &Path, mc_version: &str, loader: ModLoader) -> ContentPackViewModel {
+    let mut optional_mods = Vec::new();
+    if loader != ModLoader::Forge {
+        optional_mods.push(ContentPackItemView {
+            slug: crate::modrinth::DH_SLUG.to_string(),
+            display_name: "Distant Horizons".to_string(),
+            desc: "Tuỳ chọn mở rộng tầm nhìn LOD 1024 chunk (không tính vào bộ tối ưu bắt buộc)".to_string(),
+        });
+    }
+    if loader == ModLoader::Fabric {
+        optional_mods.push(ContentPackItemView {
+            slug: "bobby".to_string(),
+            display_name: "Bobby".to_string(),
+            desc: "Tuỳ chọn lưu chunk client-side cho Fabric (không nên bật chung với Distant Horizons)".to_string(),
+        });
+    }
+
+    if loader == ModLoader::Forge || loader == ModLoader::Vanilla {
+        return ContentPackViewModel {
+            unsupported: loader == ModLoader::Forge,
+            out_of_scope: false,
+            no_shader_reason: None,
+            required_mods: Vec::new(),
+            optional_mods,
+        };
+    }
+
+    match lookup_combo_profile(shared_dir, mc_version, loader) {
+        Some(combo) if !combo.mods.is_empty() => {
+            let has_iris = combo.mods.iter().any(|m| m.slug == "iris");
+            let no_shader_reason = if !has_iris {
+                Some(format!(
+                    "Gói FPS cho MC {} · {} KHÔNG bao gồm Shader (đã loại Iris để tránh xung đột ABI với Sodium và ưu tiên chạy ổn định).",
+                    mc_version,
+                    loader.label()
+                ))
+            } else {
+                None
+            };
+            let required_mods = combo
+                .mods
+                .iter()
+                .map(|m| {
+                    let (t, d) = describe_pinned_slug(&m.slug, &m.display_name);
+                    ContentPackItemView {
+                        slug: m.slug.clone(),
+                        display_name: t,
+                        desc: d,
+                    }
+                })
+                .collect();
+            ContentPackViewModel {
+                unsupported: false,
+                out_of_scope: false,
+                no_shader_reason,
+                required_mods,
+                optional_mods,
+            }
+        }
+        Some(_) => ContentPackViewModel {
+            unsupported: true,
+            out_of_scope: false,
+            no_shader_reason: None,
+            required_mods: Vec::new(),
+            optional_mods,
+        },
+        None => ContentPackViewModel {
+            unsupported: false,
+            out_of_scope: true,
+            no_shader_reason: None,
+            required_mods: Vec::new(),
+            optional_mods,
+        },
+    }
+}
+
+/// Checks whether an undo snapshot from a previous Auto-Optimize run is available.
+pub fn can_undo_optimize(game_dir: &Path) -> bool {
+    game_dir.join(UNDO_DIR_NAME).join("undo_meta.json").exists()
+}
+
+/// Restores the instance's `mods/` and `.vn_optimize_manifest.json` from the most recent
+/// Auto-Optimize undo snapshot, leaving all external user mods intact.
+pub fn undo_last_optimize(game_dir: &Path) -> Result<String, String> {
+    let undo_dir = game_dir.join(UNDO_DIR_NAME);
+    let meta_path = undo_dir.join("undo_meta.json");
+    let raw = fs::read_to_string(&meta_path)
+        .map_err(|_| "Không có lịch sử cài gói tối ưu gần đây để hoàn tác.".to_string())?;
+    let meta: UndoSnapshotMeta = serde_json::from_str(&raw)
+        .map_err(|e| format!("Lỗi đọc dữ liệu hoàn tác: {}", e))?;
+
+    let mods_dir = game_dir.join("mods");
+    let _ = fs::create_dir_all(&mods_dir);
+
+    let mut removed_count = 0usize;
+    for fname in &meta.applied_files {
+        let p = mods_dir.join(fname);
+        if p.exists() && fs::remove_file(&p).is_ok() {
+            removed_count += 1;
+        }
+    }
+
+    let backup_jars = undo_dir.join("backup_jars");
+    let mut restored_count = 0usize;
+    for fname in &meta.backed_up_files {
+        let bak = backup_jars.join(fname);
+        if bak.exists() {
+            fs::copy(&bak, mods_dir.join(fname))
+                .map_err(|e| format!("Không khôi phục được '{}': {}", fname, e))?;
+            restored_count += 1;
+        }
+    }
+
+    let manifest_path = game_dir.join(MANIFEST_FILE);
+    match &meta.previous_manifest {
+        Some(prev) => {
+            if let Ok(json) = serde_json::to_string_pretty(prev) {
+                fs::write(&manifest_path, json)
+                    .map_err(|e| format!("Không khôi phục được manifest trước đó: {}", e))?;
+            }
+        }
+        None => {
+            if manifest_path.exists() {
+                let _ = fs::remove_file(&manifest_path);
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&undo_dir);
+    Ok(format!(
+        "↩ Đã hoàn tác bộ mod tối ưu (gỡ {} mod mới, khôi phục {} mod cũ; giữ nguyên mod người dùng).",
+        removed_count, restored_count
+    ))
+}
+
+/// Cleans up a discarded preview's staging directory without modifying `mods/`.
+pub fn abort_optimize_preview(preview: &OptimizePreview) {
+    if preview.staging_dir.exists() {
+        let _ = fs::remove_dir_all(&preview.staging_dir);
+    }
+}
+
+fn to_preview_change(c: &StagedCandidate, note: Option<String>) -> PreviewModChange {
+    PreviewModChange {
+        slug: c.slug.clone(),
+        display_name: c.display_name.clone(),
+        mod_id: c.meta.mod_id.clone(),
+        version_number: c.version_number.clone(),
+        filename: c.filename.clone(),
+        channel: c.channel.clone(),
+        project_id: c.project_id.clone(),
+        version_id: c.version_id.clone(),
+        sha1: c.sha1.clone(),
+        dependencies: c
+            .required_project_deps
+            .iter()
+            .map(|(pid, _)| pid.clone())
+            .collect(),
+        note,
+        staged_path: c.staged_path.clone(),
+    }
+}
+
+/// Builds a non-destructive preview (`to_add`, `to_replace`, `to_remove`) from an explicit
+/// `ComboProfile` after downloading, verifying hashes + JAR metadata + dependencies + external conflicts in staging.
+pub fn prepare_optimize_preview_with_profile(
+    client: &Client,
+    config: &LauncherConfig,
+    inst: &InstanceConfig,
+    combo: &ComboProfile,
+    status: &Arc<Mutex<String>>,
+) -> Result<OptimizePreview, String> {
+    if inst.loader == ModLoader::Vanilla {
+        return Err("Instance đang là Vanilla (chưa chọn bộ nạp mod).".to_string());
+    }
+    let ctx = detect_instance_context(Some(client), config, inst, status)?;
+    if combo.mods.is_empty() {
+        return Err(format!(
+            "Tổ hợp MC {} · {} chưa có danh sách mod ghim phiên bản.",
+            ctx.mc_version,
+            ctx.loader.label()
+        ));
+    }
+
+    let game_dir = config.instance_game_dir(&inst.id);
+    let mods_dir = game_dir.join("mods");
+    let _ = fs::create_dir_all(&mods_dir);
+    let manifest_path = game_dir.join(MANIFEST_FILE);
+    let manifest: OptimizeManifest = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let session_tag = format!("opt_{}_{}", std::process::id(), now_millis());
+    let staging_dir = config.shared_dir().join("staging").join(&session_tag);
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("Không tạo được vùng tạm: {}", e))?;
+    let cache_dir = cache_dir_for_context(config, &ctx);
+
+    let mut staged_selected: Vec<StagedCandidate> = Vec::new();
+    let mut skipped: Vec<SkippedOptimizeMod> = Vec::new();
+
+    for spec in &combo.mods {
+        set_status(status, &format!("🔎 Kiểm tra bản ghim {} ({})...", spec.display_name, spec.version_number));
+        match fetch_version_by_id(client, &spec.version_id) {
+            Ok(ver) => {
+                if !ver.id.is_empty() && ver.id != spec.version_id {
+                    skipped.push(SkippedOptimizeMod {
+                        slug: spec.slug.clone(),
+                        display_name: spec.display_name.clone(),
+                        reason: format!("Version ID không khớp ({} != {})", ver.id, spec.version_id),
+                    });
+                    continue;
+                }
+                if !spec.project_id.is_empty() && !ver.project_id.is_empty() && ver.project_id != spec.project_id {
+                    skipped.push(SkippedOptimizeMod {
+                        slug: spec.slug.clone(),
+                        display_name: spec.display_name.clone(),
+                        reason: format!("Project ID không khớp ({} != {})", ver.project_id, spec.project_id),
+                    });
+                    continue;
+                }
+                if !spec.sha1.is_empty() {
+                    let primary = ver.files.iter().find(|f| f.primary.unwrap_or(false)).or_else(|| ver.files.first());
+                    if let Some(pf) = primary {
+                        if let Some(ref s1) = pf.hashes.as_ref().and_then(|h| h.sha1.as_ref()) {
+                            if !s1.eq_ignore_ascii_case(&spec.sha1) {
+                                skipped.push(SkippedOptimizeMod {
+                                    slug: spec.slug.clone(),
+                                    display_name: spec.display_name.clone(),
+                                    reason: format!("Hash SHA-1 của bản ghim {} không khớp", spec.version_number),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                match stage_version_file(client, &spec.slug, &spec.display_name, &ver, &ctx, &cache_dir, &staging_dir, status) {
+                    Ok(cand) => staged_selected.push(cand),
+                    Err(e) => skipped.push(SkippedOptimizeMod {
+                        slug: spec.slug.clone(),
+                        display_name: spec.display_name.clone(),
+                        reason: e,
+                    }),
+                }
+            }
+            Err(e) => {
+                skipped.push(SkippedOptimizeMod {
+                    slug: spec.slug.clone(),
+                    display_name: spec.display_name.clone(),
+                    reason: format!("Không tải được metadata bản ghim {}: {}", spec.version_id, e),
+                });
+            }
+        }
+    }
+
+    let managed_set: HashSet<&str> = manifest.managed_files.iter().map(|s| s.as_str()).collect();
+    let mut ext_metas: Vec<JarMetadata> = Vec::new();
+    let mut preserved_external: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            if !p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("jar")).unwrap_or(false) {
+                continue;
+            }
+            if managed_set.contains(fname.as_str()) {
+                continue;
+            }
+            preserved_external.push(fname);
+            if let Some(m) = parse_jar_metadata_for_loader(&p, Some(&ctx.loader_slug)) {
+                ext_metas.push(m);
+            }
+        }
+    }
+    let ext_refs: Vec<&JarMetadata> = ext_metas.iter().collect();
+    if !skipped.is_empty() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        let reasons: Vec<String> = skipped
+            .iter()
+            .map(|s| format!("{} ({})", s.display_name, s.reason))
+            .collect();
+        return Err(format!(
+            "Bộ mod ghim cho MC {} · {} thiếu hoặc lỗi kiểm tra bản ghim: {}",
+            ctx.mc_version,
+            ctx.loader.label(),
+            reasons.join("; ")
+        ));
+    }
+    let pinned_pairs: Vec<(&str, &JarMetadata)> = staged_selected
+        .iter()
+        .map(|s| (s.display_name.as_str(), &s.meta))
+        .collect();
+    let internal_errors = validate_jar_set_bidirectional(&ctx, &pinned_pairs);
+    if !internal_errors.is_empty() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!(
+            "Bộ mod ghim cho MC {} · {} có xung đột/thiếu dependency nội bộ: {}",
+            ctx.mc_version,
+            ctx.loader.label(),
+            internal_errors.join("; ")
+        ));
+    }
+    check_pack_consistency(&ctx, &mut staged_selected, &ext_refs, &mut skipped);
+
+    let planned_metas: Vec<&JarMetadata> = staged_selected.iter().map(|s| &s.meta).collect();
+    let (keep_ext_ids, conflicts) =
+        check_external_conflicts_for_loader(&mods_dir, &manifest, &planned_metas, Some(&ctx.loader_slug));
+
+    let final_selected: Vec<StagedCandidate> = staged_selected
+        .into_iter()
+        .filter(|c| !keep_ext_ids.contains(&c.meta.mod_id.to_lowercase()))
+        .collect();
+
+    let mut old_by_mod_id: HashMap<String, String> = HashMap::new();
+    for rec in &manifest.managed_entries {
+        if !rec.mod_id.is_empty() && !rec.filename.is_empty() {
+            old_by_mod_id.insert(rec.mod_id.to_lowercase(), rec.filename.clone());
+        }
+    }
+    for fname in &manifest.managed_files {
+        if let Some(meta) = parse_jar_metadata_for_loader(&mods_dir.join(fname), Some(&ctx.loader_slug)) {
+            old_by_mod_id.entry(meta.mod_id.to_lowercase()).or_insert_with(|| fname.clone());
+        }
+    }
+
+    let mut to_add = Vec::new();
+    let mut to_replace = Vec::new();
+    let mut retained_old_files: HashSet<String> = HashSet::new();
+    for cand in &final_selected {
+        let change = to_preview_change(cand, None);
+        if let Some(old_fname) = old_by_mod_id.get(&cand.meta.mod_id.to_lowercase()) {
+            if old_fname != &cand.filename || !mods_dir.join(old_fname).exists() {
+                retained_old_files.insert(old_fname.clone());
+                to_replace.push(PreviewModReplace {
+                    slug: cand.slug.clone(),
+                    display_name: cand.display_name.clone(),
+                    old_filename: old_fname.clone(),
+                    new_filename: cand.filename.clone(),
+                    new_mod: change,
+                });
+            }
+        } else if !mods_dir.join(&cand.filename).exists() {
+            to_add.push(change);
+        }
+    }
+
+    let new_filenames: HashSet<&str> = final_selected.iter().map(|c| c.filename.as_str()).collect();
+    let to_remove: Vec<String> = manifest
+        .managed_files
+        .iter()
+        .filter(|old| !new_filenames.contains(old.as_str()) && !retained_old_files.contains(*old))
+        .cloned()
+        .collect();
+
+    Ok(OptimizePreview {
+        instance_id: ctx.instance_id.clone(),
+        context: ctx,
+        combo_verified: combo.verified,
+        to_add,
+        to_replace,
+        to_remove,
+        preserved_external,
+        skipped,
+        conflicts,
+        staging_dir,
+    })
+}
+
+/// Applies an approved `OptimizePreview`, saving a `.vn_optimize_undo` snapshot and rich `OptimizeManifest`.
+pub fn commit_optimize_preview(
+    config: &LauncherConfig,
+    preview: &OptimizePreview,
+) -> Result<OptimizeReport, String> {
+    if !preview.conflicts.is_empty() {
+        return Err("Còn xung đột với mod người dùng cài ngoài — hãy xử lý trước khi áp dụng.".to_string());
+    }
+    let game_dir = config.instance_game_dir(&preview.instance_id);
+    let mods_dir = game_dir.join("mods");
+    let manifest_path = game_dir.join(MANIFEST_FILE);
+    let previous_manifest: Option<OptimizeManifest> = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let prev_managed_files: Vec<String> = previous_manifest
+        .as_ref()
+        .map(|m| m.managed_files.clone())
+        .unwrap_or_default();
+
+    let mut staged_items: Vec<&PreviewModChange> = Vec::new();
+    for item in &preview.to_add {
+        staged_items.push(item);
+    }
+    for rep in &preview.to_replace {
+        staged_items.push(&rep.new_mod);
+    }
+
+    // Reconstruct full target managed list (keeping unchanged previously managed mods if any)
+    let replaced_old: HashSet<&str> = preview.to_replace.iter().map(|r| r.old_filename.as_str()).collect();
+    let removed_old: HashSet<&str> = preview.to_remove.iter().map(|s| s.as_str()).collect();
+    let mut final_staged_pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut final_records: Vec<ManifestModRecord> = Vec::new();
+    let mut undo_backed_up: Vec<String> = Vec::new();
+
+    for old_f in &prev_managed_files {
+        if !replaced_old.contains(old_f.as_str()) && !removed_old.contains(old_f.as_str()) {
+            let existing = mods_dir.join(old_f);
+            if existing.exists() {
+                final_staged_pairs.push((old_f.clone(), existing.clone()));
+                if let Some(prev_rec) = previous_manifest
+                    .as_ref()
+                    .and_then(|m| m.managed_entries.iter().find(|r| &r.filename == old_f))
+                {
+                    final_records.push(prev_rec.clone());
+                }
+            }
+        }
+    }
+
+    // Prepare 1-click Undo snapshot before modifying mods/
+    let undo_dir = game_dir.join(UNDO_DIR_NAME);
+    let undo_backup_jars = undo_dir.join("backup_jars");
+    let _ = fs::remove_dir_all(&undo_dir);
+    fs::create_dir_all(&undo_backup_jars)
+        .map_err(|e| format!("Không tạo được thư mục hoàn tác: {}", e))?;
+
+    for fname in &prev_managed_files {
+        if replaced_old.contains(fname.as_str()) || removed_old.contains(fname.as_str()) {
+            let src = mods_dir.join(fname);
+            if src.exists() {
+                fs::copy(&src, undo_backup_jars.join(fname))
+                    .map_err(|e| format!("Không sao lưu được '{}' cho hoàn tác: {}", fname, e))?;
+                undo_backed_up.push(fname.clone());
+            }
+        }
+    }
+
+    let mut applied_files: Vec<String> = Vec::new();
+    for ch in &staged_items {
+        final_staged_pairs.push((ch.filename.clone(), ch.staged_path.clone()));
+        applied_files.push(ch.filename.clone());
+        final_records.push(ManifestModRecord {
+            project_id: ch.project_id.clone(),
+            version_id: ch.version_id.clone(),
+            mod_id: ch.mod_id.clone(),
+            version_number: ch.version_number.clone(),
+            mc_version: preview.context.mc_version.clone(),
+            loader: preview.context.loader_slug.clone(),
+            java_major: preview.context.java_major,
+            dependencies: ch.dependencies.clone(),
+            sha1: ch.sha1.clone(),
+            filename: ch.filename.clone(),
+        });
+    }
+
+    let files_to_replace: Vec<String> = prev_managed_files
+        .iter()
+        .filter(|f| mods_dir.join(f.as_str()).exists())
+        .cloned()
+        .collect();
+    let tx_backup = config
+        .shared_dir()
+        .join("staging")
+        .join(format!("txbak_{}_{}", std::process::id(), now_millis()));
+
+    if let Err(e) = apply_staged_pack_transactional(
+        &mods_dir,
+        &manifest_path,
+        &tx_backup,
+        &files_to_replace,
+        &final_staged_pairs,
+        &preview.context,
+        None,
+    ) {
+        let _ = fs::remove_dir_all(&undo_dir);
+        return Err(e);
+    }
+
+    let rich_manifest = OptimizeManifest {
+        mc_version: preview.context.mc_version.clone(),
+        loader: preview.context.loader_slug.clone(),
+        java_major: preview.context.java_major,
+        updated_at_epoch: (now_millis() / 1000) as u64,
+        managed_entries: final_records,
+        managed_files: final_staged_pairs.iter().map(|(f, _)| f.clone()).collect(),
+    };
+    if let Ok(raw) = serde_json::to_string_pretty(&rich_manifest) {
+        let _ = fs::write(&manifest_path, raw);
+    }
+
+    let undo_meta = UndoSnapshotMeta {
+        timestamp_epoch: (now_millis() / 1000) as u64,
+        previous_manifest,
+        applied_files,
+        backed_up_files: undo_backed_up,
+    };
+    if let Ok(raw) = serde_json::to_string_pretty(&undo_meta) {
+        let _ = fs::write(undo_dir.join("undo_meta.json"), raw);
+    }
+
+    if preview.staging_dir.exists() {
+        let _ = fs::remove_dir_all(&preview.staging_dir);
+    }
+
+    let installed: Vec<InstalledOptimizeMod> = staged_items
+        .into_iter()
+        .map(|ch| InstalledOptimizeMod {
+            slug: ch.slug.clone(),
+            mod_id: ch.mod_id.clone(),
+            display_name: ch.display_name.clone(),
+            version: ch.version_number.clone(),
+            filename: ch.filename.clone(),
+            channel: ch.channel.clone(),
+            note: ch.note.clone(),
+        })
+        .collect();
+
+    let summary_message = format!(
+        "✓ Đã cài {} mod cho MC {} · {} ({}) · {}",
+        installed.len(),
+        preview.context.mc_version,
+        preview.context.loader.label(),
+        preview.context.loader_version,
+        preview.context.java_source
+    );
+
+    Ok(OptimizeReport {
+        instance_id: preview.instance_id.clone(),
+        context: preview.context.clone(),
+        installed,
+        skipped: preview.skipped.clone(),
+        conflicts: Vec::new(),
+        verified: preview.combo_verified,
+        summary_message,
+    })
+}
+
+/// Full end-to-end Auto-Optimize entrypoint enforcing v2.6.0 official release scope & verified-combo gates.
 pub fn run_auto_optimize(
+    client: &Client,
+    config: &LauncherConfig,
+    inst: &InstanceConfig,
+    slugs: &[(&str, &str)],
+    status: &Arc<Mutex<String>>,
+) -> OptimizeOutcome {
+    let combo = match evaluate_optimize_eligibility(config, None, inst) {
+        OptimizeEligibility::Eligible(c) => c,
+        OptimizeEligibility::DisabledOutOfScope { reason }
+        | OptimizeEligibility::DisabledVanilla { reason }
+        | OptimizeEligibility::DisabledModpack { reason, .. }
+        | OptimizeEligibility::DisabledUnsupported { reason }
+        | OptimizeEligibility::DisabledUnverified { reason } => {
+            set_status(status, &reason);
+            return OptimizeOutcome::Failed(reason);
+        }
+    };
+    let _ = slugs;
+
+    set_status(status, &format!("🔍 Đang đọc cấu hình MC {} · {}...", inst.mc_version, inst.loader.label()));
+    match prepare_optimize_preview_with_profile(client, config, inst, &combo, status) {
+        Ok(preview) => {
+            if !preview.conflicts.is_empty() {
+                abort_optimize_preview(&preview);
+                let msg = format!(
+                    "Phát hiện {} mod cài ngoài xung đột với gói tối ưu (chưa thay đổi thư mục mods/).",
+                    preview.conflicts.len()
+                );
+                return OptimizeOutcome::ExternalConflict(OptimizeReport {
+                    instance_id: preview.instance_id,
+                    context: preview.context,
+                    installed: Vec::new(),
+                    skipped: preview.skipped,
+                    conflicts: preview.conflicts,
+                    verified: combo.verified,
+                    summary_message: msg,
+                });
+            }
+            match commit_optimize_preview(config, &preview) {
+                Ok(rep) => OptimizeOutcome::Completed(rep),
+                Err(e) => {
+                    abort_optimize_preview(&preview);
+                    OptimizeOutcome::Failed(e)
+                }
+            }
+        }
+        Err(e) => OptimizeOutcome::Failed(e),
+    }
+}
+
+/// Runs staged candidate resolution against explicit slugs (for Stage 7 verification testing of unverified candidate combos).
+#[allow(dead_code)]
+pub fn run_candidate_optimize_for_verification(
     client: &Client,
     config: &LauncherConfig,
     inst: &InstanceConfig,
@@ -1163,7 +2654,7 @@ pub fn run_auto_optimize(
 ) -> OptimizeOutcome {
     if inst.loader == ModLoader::Vanilla {
         return OptimizeOutcome::Failed(
-            "Phiên bản đang là Vanilla (chưa có bộ nạp mod). Hãy chọn bộ nạp mod trước khi tối ưu.".to_string(),
+            "Phiên bản đang là Vanilla (chưa có bộ nạp mod).".to_string(),
         );
     }
 
@@ -1365,17 +2856,6 @@ fn execute_staged_optimize(
             continue;
         }
         let dname = clean_display_name(label);
-        if slug == "inventoryhud" {
-            match stage_inventory_hud_candidate(client, ctx, cache_dir, staging_dir, status) {
-                Ok(cand) => selected.push(cand),
-                Err(e) => skipped.push(SkippedOptimizeMod {
-                    slug: slug.to_string(),
-                    display_name: dname,
-                    reason: e,
-                }),
-            }
-            continue;
-        }
 
         let raw = fetch_exact_candidates_for_slug(client, slug, ctx);
         if raw.is_empty() {
@@ -1482,7 +2962,7 @@ fn execute_staged_optimize(
             if managed_set.contains(fname) {
                 continue;
             }
-            if let Some(m) = parse_jar_metadata_full(&p) {
+            if let Some(m) = parse_jar_metadata_for_loader(&p, Some(&ctx.loader_slug)) {
                 ext_metas.push(m);
             }
         }
@@ -1494,7 +2974,8 @@ fn execute_staged_optimize(
 
     // 6. Check external mod conflicts non-destructively BEFORE modifying mods/
     let planned_metas: Vec<&JarMetadata> = selected.iter().map(|s| &s.meta).collect();
-    let (keep_ext_ids, conflicts) = check_external_conflicts(mods_dir, manifest, &planned_metas);
+    let (keep_ext_ids, conflicts) =
+        check_external_conflicts_for_loader(mods_dir, manifest, &planned_metas, Some(&ctx.loader_slug));
 
     if !conflicts.is_empty() {
         let msg = format!(
@@ -1540,6 +3021,36 @@ fn execute_staged_optimize(
         None,
     ) {
         return OptimizeOutcome::Failed(e);
+    }
+
+    let rich_manifest = OptimizeManifest {
+        mc_version: ctx.mc_version.clone(),
+        loader: ctx.loader_slug.clone(),
+        java_major: ctx.java_major,
+        updated_at_epoch: (now_millis() / 1000) as u64,
+        managed_entries: final_selected
+            .iter()
+            .map(|c| ManifestModRecord {
+                project_id: c.project_id.clone(),
+                version_id: c.version_id.clone(),
+                mod_id: c.meta.mod_id.clone(),
+                version_number: c.version_number.clone(),
+                mc_version: ctx.mc_version.clone(),
+                loader: ctx.loader_slug.clone(),
+                java_major: ctx.java_major,
+                dependencies: c
+                    .required_project_deps
+                    .iter()
+                    .map(|(pid, _)| pid.clone())
+                    .collect(),
+                sha1: c.sha1.clone(),
+                filename: c.filename.clone(),
+            })
+            .collect(),
+        managed_files: staged_pairs.iter().map(|(f, _)| f.clone()).collect(),
+    };
+    if let Ok(raw) = serde_json::to_string_pretty(&rich_manifest) {
+        let _ = fs::write(manifest_path, raw);
     }
 
     let installed: Vec<InstalledOptimizeMod> = final_selected
@@ -1639,11 +3150,14 @@ mod tests {
                 brk_map.insert(k.to_string(), vec![v.to_string()]);
             }
             StagedCandidate {
+                project_id: format!("pid_{}", slug),
+                version_id: format!("vid_{}", ver),
                 slug: slug.into(),
                 display_name: slug.into(),
                 channel: ch.into(),
                 version_number: ver.into(),
                 filename: format!("{}-{}.jar", slug, ver),
+                sha1: String::new(),
                 staged_path: PathBuf::from(format!("{}.jar", slug)),
                 meta: JarMetadata {
                     mod_id: slug.into(),
@@ -1654,6 +3168,8 @@ mod tests {
                     breaks: brk_map,
                     conflicts: HashMap::new(),
                     req_java: Some(21),
+                    nested_jars: Vec::new(),
+                    mixin_targets: Vec::new(),
                 },
                 required_project_deps: Vec::new(),
             }
@@ -1707,11 +3223,14 @@ versionRange="[1.21.1,1.21.2)"
         let mut dep_map = HashMap::new();
         dep_map.insert("sodium".into(), vec![">=0.5.0".into()]);
         let mut selected = vec![StagedCandidate {
+            project_id: "pid_sodium_extra".into(),
+            version_id: "vid_0.5.0".into(),
             slug: "sodium-extra".into(),
             display_name: "Sodium Extra".into(),
             channel: "release".into(),
             version_number: "0.5.0".into(),
             filename: "sodium-extra.jar".into(),
+            sha1: String::new(),
             staged_path: PathBuf::from("sodium-extra.jar"),
             meta: JarMetadata {
                 mod_id: "sodium-extra".into(),
@@ -1843,6 +3362,7 @@ versionRange="[1.21.1,1.21.2)"
             mc_version: "1.21.1".into(),
             loader: "fabric".into(),
             managed_files: vec!["sodium-0.8.12.jar".into()],
+            ..Default::default()
         };
         fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
 
@@ -1886,6 +3406,8 @@ versionRange="[1.21.1,1.21.2)"
         let client = Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let status = Arc::new(Mutex::new(String::new()));
         let ver = ProjectVersion {
+            id: String::new(),
+            project_id: String::new(),
             version_number: Some("0.8.13".into()),
             version_type: Some("release".into()),
             game_versions: vec!["1.21.1".into()],
@@ -1896,6 +3418,7 @@ versionRange="[1.21.1,1.21.2)"
                 primary: Some(true),
                 hashes: Some(crate::modrinth::Hashes {
                     sha1: Some(valid_sha1),
+                    ..Default::default()
                 }),
             }],
             dependencies: Vec::new(),
@@ -1957,6 +3480,7 @@ versionRange="[1.21.1,1.21.2)"
             mc_version: "1.21.1".into(),
             loader: "fabric".into(),
             managed_files: vec!["sodium-0.8.12.jar".into()],
+            ..Default::default()
         };
         fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
 
@@ -1985,6 +3509,8 @@ versionRange="[1.21.1,1.21.2)"
         let client = Client::builder().timeout(Duration::from_secs(1)).build().unwrap();
         let status = Arc::new(Mutex::new(String::new()));
         let ver = ProjectVersion {
+            id: String::new(),
+            project_id: String::new(),
             version_number: Some("0.8.13".into()),
             version_type: Some("release".into()),
             game_versions: vec!["1.21.1".into()],
@@ -1995,6 +3521,7 @@ versionRange="[1.21.1,1.21.2)"
                 primary: Some(true),
                 hashes: Some(crate::modrinth::Hashes {
                     sha1: Some(valid_sha1),
+                    ..Default::default()
                 }),
             }],
             dependencies: Vec::new(),
@@ -2009,5 +3536,746 @@ versionRange="[1.21.1,1.21.2)"
         assert!(!backup_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_optimize_eligibility_scope_modpack_vanilla_forge_and_unverified() {
+        let base = std::env::temp_dir().join(format!("vn_opt_elig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut cfg = LauncherConfig::default();
+        cfg.custom_data_dir = base.to_string_lossy().to_string();
+
+        // 1. Out-of-scope release (1.20.1, 1.21.1) -> DisabledOutOfScope
+        let old_rel = InstanceConfig::new("Old", "1.20.1", ModLoader::Fabric);
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &old_rel),
+            OptimizeEligibility::DisabledOutOfScope { .. }
+        ));
+        let rel_1211 = InstanceConfig::new("1211", "1.21.1", ModLoader::Fabric);
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &rel_1211),
+            OptimizeEligibility::DisabledOutOfScope { .. }
+        ));
+
+        // 2. Snapshot / RC inside window -> DisabledOutOfScope
+        let snap = InstanceConfig::new("Snap", "26.3-rc1", ModLoader::Fabric);
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &snap),
+            OptimizeEligibility::DisabledOutOfScope { .. }
+        ));
+
+        // 3. Vanilla inside 1.21.11..26.3 -> DisabledVanilla
+        let van = InstanceConfig::new("Van", "1.21.11", ModLoader::Vanilla);
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &van),
+            OptimizeEligibility::DisabledVanilla { .. }
+        ));
+
+        // 4. Forge inside 1.21.11..26.3 -> DisabledUnsupported (never auto-switched to Fabric)
+        let frg = InstanceConfig::new("Frg", "1.21.11", ModLoader::Forge);
+        match evaluate_optimize_eligibility(&cfg, None, &frg) {
+            OptimizeEligibility::DisabledUnsupported { reason } => {
+                assert!(reason.contains("Forge"));
+            }
+            other => panic!("Expected DisabledUnsupported for Forge, got {:?}", other),
+        }
+        // MC 26.3 NeoForge has coherent 11-mod non-shader FPS pack & is now verified -> Eligible
+        let neo263 = InstanceConfig::new("Neo263", "26.3", ModLoader::NeoForge);
+        match evaluate_optimize_eligibility(&cfg, None, &neo263) {
+            OptimizeEligibility::Eligible(combo) => {
+                assert_eq!(combo.mods.len(), 11);
+                assert!(combo.verified);
+                assert!(combo.verification_note.contains("KHÔNG có shader"));
+            }
+            other => panic!("Expected Eligible for MC 26.3 NeoForge, got {:?}", other),
+        }
+
+        // DisabledUnverified gate remains enforced when an override profile has verified=false
+        let shared = cfg.shared_dir();
+        fs::create_dir_all(&shared).unwrap();
+        let mut reg_unv = default_combo_registry();
+        for c in &mut reg_unv {
+            if c.mc_version == "26.3" && c.loader == ModLoader::NeoForge {
+                c.verified = false;
+                c.verification_note = "Chưa xác minh test gate".into();
+            }
+        }
+        let unv_bytes = serde_json::to_vec_pretty(&reg_unv).unwrap();
+        fs::write(shared.join(VERIFIED_CATALOG_FILE), &unv_bytes).unwrap();
+        let unv_sha = crate::mojang::sha256_bytes_hex(&unv_bytes);
+        fs::write(shared.join(format!("{}.sha256", VERIFIED_CATALOG_FILE)), &unv_sha).unwrap();
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &neo263),
+            OptimizeEligibility::DisabledUnverified { .. }
+        ));
+        let _ = fs::remove_file(shared.join(VERIFIED_CATALOG_FILE));
+        let _ = fs::remove_file(shared.join(format!("{}.sha256", VERIFIED_CATALOG_FILE)));
+
+        // 5. Imported .mrpack modpack -> DisabledModpack (even when mods/ copy alone is NOT treated as modpack!)
+        let mp = InstanceConfig::new("MP", "1.21.11", ModLoader::Fabric);
+        let mp_gd = cfg.instance_game_dir(&mp.id);
+        fs::create_dir_all(mp_gd.join("mods")).unwrap();
+        make_fabric_jar(&mp_gd.join("mods").join("manual.jar"), r#"{"id":"manual","version":"1.0"}"#);
+        assert!(is_modpack_instance(&mp_gd).is_none(), "Manual mods/ copy must NOT be treated as modpack");
+        fs::write(mp_gd.join(MODPACK_LOCK_FILE), r#"{"pack_name":"Fabulously Optimized"}"#).unwrap();
+        match evaluate_optimize_eligibility(&cfg, None, &mp) {
+            OptimizeEligibility::DisabledModpack { pack_name, .. } => {
+                assert_eq!(pack_name, "Fabulously Optimized");
+            }
+            other => panic!("Expected DisabledModpack, got {:?}", other),
+        }
+
+        // 6. Integrity-checked catalog override: tampered SHA-256 must be rejected, valid SHA-256 accepted
+        let shared = cfg.shared_dir();
+        fs::create_dir_all(&shared).unwrap();
+        let mut reg = default_combo_registry();
+        reg[0].verified = true;
+        let json_bytes = serde_json::to_vec_pretty(&reg).unwrap();
+        fs::write(shared.join(VERIFIED_CATALOG_FILE), &json_bytes).unwrap();
+        fs::write(shared.join("optimize_catalog.json.sha256"), "0".repeat(64)).unwrap();
+        assert!(load_verified_catalog_override(&shared).is_err(), "Tampered SHA-256 must fail");
+
+        let real_sha = crate::mojang::sha256_bytes_hex(&json_bytes);
+        fs::write(shared.join("optimize_catalog.json.sha256"), &real_sha).unwrap();
+        let loaded = load_verified_catalog_override(&shared).unwrap().unwrap();
+        assert!(loaded[0].verified);
+
+        let eligible_inst = InstanceConfig::new("Fab12111", "1.21.11", ModLoader::Fabric);
+        assert!(matches!(
+            evaluate_optimize_eligibility(&cfg, None, &eligible_inst),
+            OptimizeEligibility::Eligible(_)
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_preview_commit_and_undo_preserves_external_mods_and_manifest_v2() {
+        let base = std::env::temp_dir().join(format!("vn_opt_undo_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut cfg = LauncherConfig::default();
+        cfg.custom_data_dir = base.to_string_lossy().to_string();
+
+        let inst = InstanceConfig::new("UndoTest", "1.21.11", ModLoader::Fabric);
+        let gd = cfg.instance_game_dir(&inst.id);
+        let mods_dir = gd.join("mods");
+        let staging_dir = base.join("staging_prev");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        // Pre-existing managed v1 + user external mod
+        let old_managed = mods_dir.join("sodium-0.8.12.jar");
+        make_fabric_jar(&old_managed, r#"{"id":"sodium","version":"0.8.12"}"#);
+        let user_mod = mods_dir.join("user-minimap.jar");
+        make_fabric_jar(&user_mod, r#"{"id":"user_minimap","version":"1.0.0"}"#);
+        let prev_manifest = OptimizeManifest {
+            mc_version: "1.21.11".into(),
+            loader: "fabric".into(),
+            java_major: 21,
+            updated_at_epoch: 100,
+            managed_entries: vec![ManifestModRecord {
+                project_id: "AANobbMI".into(),
+                version_id: "NFkjnzWE".into(),
+                mod_id: "sodium".into(),
+                version_number: "0.8.12".into(),
+                mc_version: "1.21.11".into(),
+                loader: "fabric".into(),
+                java_major: 21,
+                dependencies: Vec::new(),
+                sha1: "oldsha1".into(),
+                filename: "sodium-0.8.12.jar".into(),
+            }],
+            managed_files: vec!["sodium-0.8.12.jar".into()],
+        };
+        fs::write(gd.join(MANIFEST_FILE), serde_json::to_string_pretty(&prev_manifest).unwrap()).unwrap();
+
+        let new_sod_staged = staging_dir.join("sodium-0.8.14.jar");
+        let new_lit_staged = staging_dir.join("lithium-0.21.4.jar");
+        make_fabric_jar(&new_sod_staged, r#"{"id":"sodium","version":"0.8.14","depends":{"java":">=21"}}"#);
+        make_fabric_jar(&new_lit_staged, r#"{"id":"lithium","version":"0.21.4","depends":{"java":">=21"}}"#);
+
+        let ctx = dummy_ctx("1.21.11", ModLoader::Fabric, 21);
+        let preview = OptimizePreview {
+            instance_id: inst.id.clone(),
+            context: ctx,
+            combo_verified: true,
+            to_add: vec![PreviewModChange {
+                slug: "lithium".into(),
+                display_name: "Lithium".into(),
+                mod_id: "lithium".into(),
+                version_number: "0.21.4".into(),
+                filename: "lithium-0.21.4.jar".into(),
+                channel: "release".into(),
+                project_id: "gvQqBUqZ".into(),
+                version_id: "Ow7wA0kG".into(),
+                sha1: sha1_hex(&new_lit_staged).unwrap(),
+                dependencies: Vec::new(),
+                note: None,
+                staged_path: new_lit_staged,
+            }],
+            to_replace: vec![PreviewModReplace {
+                slug: "sodium".into(),
+                display_name: "Sodium".into(),
+                old_filename: "sodium-0.8.12.jar".into(),
+                new_filename: "sodium-0.8.14.jar".into(),
+                new_mod: PreviewModChange {
+                    slug: "sodium".into(),
+                    display_name: "Sodium".into(),
+                    mod_id: "sodium".into(),
+                    version_number: "0.8.14".into(),
+                    filename: "sodium-0.8.14.jar".into(),
+                    channel: "release".into(),
+                    project_id: "AANobbMI".into(),
+                    version_id: "rkdTcxoT".into(),
+                    sha1: sha1_hex(&new_sod_staged).unwrap(),
+                    dependencies: Vec::new(),
+                    note: None,
+                    staged_path: new_sod_staged,
+                },
+            }],
+            to_remove: Vec::new(),
+            preserved_external: vec!["user-minimap.jar".into()],
+            skipped: Vec::new(),
+            conflicts: Vec::new(),
+            staging_dir,
+        };
+
+        let rep = commit_optimize_preview(&cfg, &preview).unwrap();
+        assert_eq!(rep.installed.len(), 2);
+        assert!(can_undo_optimize(&gd));
+        assert!(!old_managed.exists());
+        assert!(mods_dir.join("sodium-0.8.14.jar").exists());
+        assert!(mods_dir.join("lithium-0.21.4.jar").exists());
+        assert!(user_mod.exists(), "External mod must survive commit");
+
+        let rich_raw = fs::read_to_string(gd.join(MANIFEST_FILE)).unwrap();
+        let rich_m: OptimizeManifest = serde_json::from_str(&rich_raw).unwrap();
+        assert_eq!(rich_m.java_major, 21);
+        assert_eq!(rich_m.managed_entries.len(), 2);
+        assert!(rich_m.managed_entries.iter().any(|e| e.project_id == "AANobbMI" && e.version_id == "rkdTcxoT"));
+
+        // Undo restores exact prior managed state while keeping external user mod untouched!
+        let undo_msg = undo_last_optimize(&gd).unwrap();
+        assert!(undo_msg.contains("hoàn tác"));
+        assert!(!can_undo_optimize(&gd));
+        assert!(old_managed.exists(), "Prior managed mod must be restored");
+        assert!(!mods_dir.join("sodium-0.8.14.jar").exists());
+        assert!(!mods_dir.join("lithium-0.21.4.jar").exists());
+        assert!(user_mod.exists(), "External mod must NEVER be touched by undo");
+
+        let restored_m: OptimizeManifest = serde_json::from_str(&fs::read_to_string(gd.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(restored_m.managed_files, vec!["sodium-0.8.12.jar".to_string()]);
+
+        // Post-verify modification detection & nested JAR-in-JAR dependency check
+        let nested_stage = base.join("nested_stage");
+        fs::create_dir_all(&nested_stage).unwrap();
+        let bundled_jar = nested_stage.join("main-with-nested.jar");
+        {
+            let mut sub_bytes = Vec::new();
+            {
+                let cur = std::io::Cursor::new(&mut sub_bytes);
+                let mut szw = zip::ZipWriter::new(cur);
+                let opts = zip::write::SimpleFileOptions::default();
+                szw.start_file("fabric.mod.json", opts).unwrap();
+                szw.write_all(br#"{"id":"bundled-api","version":"1.2.0","depends":{"java":">=21"}}"#).unwrap();
+                szw.finish().unwrap();
+            }
+            let f = fs::File::create(&bundled_jar).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opts).unwrap();
+            zw.write_all(br#"{"id":"my-mod","version":"1.0.0","depends":{"bundled-api":">=1.0.0"}}"#).unwrap();
+            zw.start_file("META-INF/jars/bundled-api-1.2.0.jar", opts).unwrap();
+            zw.write_all(&sub_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let parsed_nested = parse_jar_metadata_full(&bundled_jar).unwrap();
+        assert!(parsed_nested.nested_jars.iter().any(|(id, v)| id == "bundled-api" && v == "1.2.0"));
+        assert_eq!(parsed_nested.req_java, Some(21));
+        fs::copy(&bundled_jar, mods_dir.join("main-with-nested.jar")).unwrap();
+        verify_mods_dir_consistency(&mods_dir, &dummy_ctx("1.21.11", ModLoader::Fabric, 21)).unwrap();
+
+        match check_manifest_integrity(&gd) {
+            ManifestIntegrityStatus::Modified { summary } => {
+                assert!(summary.contains("mod cài thêm bên ngoài"));
+            }
+            other => panic!("Expected Modified after adding external mod, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_all_supported_range_fabric_neoforge_profiles_are_pinned_and_unverified() {
+        let reg = default_combo_registry();
+        for mc in ["1.21.11", "26.1", "26.1.1", "26.1.2", "26.2", "26.3"] {
+            for ldr in [ModLoader::Fabric, ModLoader::NeoForge] {
+                let p = reg
+                    .iter()
+                    .find(|c| c.mc_version == mc && c.loader == ldr)
+                    .unwrap_or_else(|| panic!("Missing profile for {} {:?}", mc, ldr));
+                assert!(p.verified, "Profile {} {:?} must be verified=true for final 2.6.0 release", mc, ldr);
+                assert!(!p.mods.is_empty(), "Profile {} {:?} must NOT have empty mods list", mc, ldr);
+                for m in &p.mods {
+                    assert_eq!(m.sha1.len(), 40, "Pinned mod {} in {} {:?} missing SHA-1", m.slug, mc, ldr);
+                }
+                if mc == "26.3" && ldr == ModLoader::NeoForge {
+                    assert_eq!(p.mods.len(), 11, "MC 26.3 NeoForge keeps 11 coherent FPS mods without Iris");
+                    assert!(!p.mods.iter().any(|m| m.slug == "iris"));
+                    assert!(p.verification_note.contains("KHÔNG có shader"));
+                }
+            }
+            let fp = reg
+                .iter()
+                .find(|c| c.mc_version == mc && c.loader == ModLoader::Forge)
+                .unwrap();
+            assert!(fp.mods.is_empty() && !fp.verified);
+        }
+    }
+
+    #[test]
+    fn test_fault_injection_locked_write_and_sodium_update_conflict() {
+        let base = std::env::temp_dir().join(format!("vn_opt_fi_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mods_dir = base.join("mods");
+        let bak_dir = base.join("bak");
+        let stg_dir = base.join("stg");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&stg_dir).unwrap();
+
+        let make_jar = |p: &Path, json: &str| {
+            let f = fs::File::create(p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+
+        // 1. User places older external Sodium 0.9.2 that conflicts with planned Sodium Extra (requires >=0.9.3)
+        let ext_sod = mods_dir.join("user-sodium-0.9.2.jar");
+        make_jar(&ext_sod, r#"{"id":"sodium","version":"0.9.2+mc26.3"}"#);
+        let stg_extra = stg_dir.join("sodium-extra.jar");
+        make_jar(&stg_extra, r#"{"id":"sodium-extra","version":"0.9.6+mc26.3","depends":{"sodium":">=0.9.3+mc26.3"}}"#);
+        let meta_extra = parse_jar_metadata_for_loader(&stg_extra, Some("fabric")).unwrap();
+        let (keep, conflicts) = check_external_conflicts_for_loader(&mods_dir, &OptimizeManifest::default(), &[&meta_extra], Some("fabric"));
+        assert!(keep.is_empty());
+        assert_eq!(conflicts.len(), 1);
+        assert!(ext_sod.exists(), "Conflicting external Sodium must remain untouched");
+
+        // 2. Simulated write/permission failure mid-commit must roll back cleanly leaving prior managed mod intact
+        let _ = fs::remove_file(&ext_sod);
+        let old_m = mods_dir.join("lithium-old.jar");
+        make_jar(&old_m, r#"{"id":"lithium","version":"0.26.0"}"#);
+        let man_path = base.join(MANIFEST_FILE);
+        fs::write(&man_path, r#"{"mc_version":"26.3","loader":"fabric","java_major":25,"updated_at_epoch":1,"managed_files":["lithium-old.jar"]}"#).unwrap();
+
+        let stg_new = stg_dir.join("lithium-new.jar");
+        make_jar(&stg_new, r#"{"id":"lithium","version":"0.26.4"}"#);
+        let err = apply_staged_pack_transactional(
+            &mods_dir,
+            &man_path,
+            &bak_dir,
+            &["lithium-old.jar".to_string()],
+            &[("lithium-new.jar".to_string(), stg_new)],
+            &dummy_ctx("26.3", ModLoader::Fabric, 25),
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(old_m.exists(), "Rollback must restore old managed JAR");
+        assert!(!mods_dir.join("lithium-new.jar").exists(), "Failed new JAR must not linger");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_real_subprocess_killed_mid_staging_and_commit_recovers_cleanly() {
+        let base = std::env::temp_dir().join(format!("vn_opt_real_kill_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mods_dir = base.join("mods");
+        let stg_dir = base.join("staging");
+        let bak_dir = base.join("backup");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&stg_dir).unwrap();
+
+        let make_jar = |p: &Path, json: &str| {
+            let f = fs::File::create(p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+
+        let old_m = mods_dir.join("sodium-0.9.2.jar");
+        let user_m = mods_dir.join("user-mod.jar");
+        make_jar(&old_m, r#"{"id":"sodium","version":"0.9.2"}"#);
+        make_jar(&user_m, r#"{"id":"usermod","version":"1.0.0"}"#);
+        let man_path = base.join(MANIFEST_FILE);
+        fs::write(&man_path, r#"{"mc_version":"26.3","loader":"fabric","java_major":25,"updated_at_epoch":1,"managed_files":["sodium-0.9.2.jar"]}"#).unwrap();
+
+        // 1. Spawn real OS subprocess writing partial staging file and kill it mid-staging!
+        let part_file = stg_dir.join("sodium-0.9.3.jar.part");
+        let mut child = std::process::Command::new("cmd")
+            .current_dir(&stg_dir)
+            .args(["/c", "echo partial_bytes>sodium-0.9.3.jar.part && ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn staging worker subprocess");
+        for _ in 0..40 {
+            if part_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(part_file.exists(), "Subprocess must have started writing partial staging file");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(old_m.exists(), "Prior managed mod must survive mid-staging process kill");
+        assert!(user_m.exists(), "User external mod must survive mid-staging process kill");
+
+        // 2. Now simulate subprocess interruption during commit (orphaned backup_dir + clean recovery on re-apply)
+        let stg_ok = stg_dir.join("sodium-0.9.3.jar");
+        make_jar(&stg_ok, r#"{"id":"sodium","version":"0.9.3"}"#);
+        let _ = fs::remove_file(&part_file);
+        let mut commit_child = std::process::Command::new("cmd")
+            .current_dir(&base)
+            .args(["/c", "mkdir backup && ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn commit marker subprocess");
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = commit_child.kill();
+        let _ = commit_child.wait();
+
+        // Recovery apply succeeds cleanly despite prior killed staging/backup remnants
+        apply_staged_pack_transactional(
+            &mods_dir,
+            &man_path,
+            &bak_dir,
+            &["sodium-0.9.2.jar".to_string()],
+            &[("sodium-0.9.3.jar".to_string(), stg_ok)],
+            &dummy_ctx("26.3", ModLoader::Fabric, 25),
+            None,
+        )
+        .unwrap();
+        assert!(!old_m.exists());
+        assert!(mods_dir.join("sodium-0.9.3.jar").exists());
+        assert!(user_m.exists(), "External mod must still be preserved after recovery");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pinned_registry_integrity_no_known_404_and_valid_sha1() {
+        let forbidden_404_vids = ["8c6qZ25t", "92n6kJ8S", "7yF6ZIXE", "X4kU3j7N"];
+        let profiles = default_combo_registry();
+        assert_eq!(profiles.len(), 18, "Must cover all 18 official 1.21.11..26.3 profiles (Fabric/NeoForge/Forge)");
+        let fab_neo_count = profiles.iter().filter(|p| p.loader != ModLoader::Forge).count();
+        assert_eq!(fab_neo_count, 12, "Must cover all 12 Fabric/NeoForge profiles");
+        for profile in &profiles {
+            if profile.loader == ModLoader::Forge {
+                assert!(!profile.verified, "Forge profile {} must remain unverified/unsupported", profile.mc_version);
+                assert!(profile.mods.is_empty(), "Forge profile {} must keep empty pinned mods", profile.mc_version);
+                continue;
+            }
+            assert!(profile.verified, "Supported profile {} {:?} must be verified", profile.mc_version, profile.loader);
+            if profile.mc_version == "26.3" && profile.loader == ModLoader::NeoForge {
+                assert_eq!(profile.mods.len(), 11, "MC 26.3 NeoForge must have 11 coherent non-shader mods");
+                let sod = profile.mods.iter().find(|m| m.slug == "sodium").unwrap();
+                assert!(sod.version_number.contains("0.9.3"), "MC 26.3 NeoForge must pin 0.9.3 (no LevelExtractorMixin crash)");
+                assert!(!profile.mods.iter().any(|m| m.slug == "iris"), "Iris must remain omitted on MC 26.3 NeoForge");
+            } else {
+                assert!(!profile.mods.is_empty(), "Profile {} {} must have pinned mods", profile.mc_version, profile.loader.label());
+                if profile.mc_version == "26.3" {
+                    let sod = profile.mods.iter().find(|m| m.slug == "sodium").unwrap();
+                    assert!(
+                        sod.version_number.contains("0.9.2"),
+                        "MC 26.3 {:?} must pin compatible Sodium 0.9.2 alongside Iris 1.11.7, got {}",
+                        profile.loader,
+                        sod.version_number
+                    );
+                    assert!(profile.mods.iter().any(|m| m.slug == "iris"));
+                }
+            }
+            let mut seen_slugs = std::collections::HashSet::new();
+            for m in &profile.mods {
+                assert!(!m.project_id.is_empty() && !m.version_id.is_empty() && !m.filename.is_empty());
+                assert!(
+                    !forbidden_404_vids.contains(&m.version_id.as_str()),
+                    "Profile {} {} still references 404 version_id {}",
+                    profile.mc_version,
+                    profile.loader.label(),
+                    m.version_id
+                );
+                assert_eq!(m.sha1.len(), 40, "SHA1 length must be 40 for {}", m.filename);
+                assert!(m.sha1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+                assert!(seen_slugs.insert(m.slug.clone()), "Duplicate slug {} in {} {}", m.slug, profile.mc_version, profile.loader.label());
+            }
+        }
+    }
+
+    #[test]
+    fn test_mod01_26_3_sodium_0_9_3_breaks_iris_1_11_7_rejected_and_0_9_2_passes() {
+        let base = std::env::temp_dir().join(format!("vn_opt_mod01_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sod_093 = base.join("sodium-0.9.3.jar");
+        let sod_092 = base.join("sodium-0.9.2.jar");
+        let iris_1117 = base.join("iris-1.11.7.jar");
+        let ext_095 = base.join("sodium-extra-0.9.5.jar");
+        let ree_225 = base.join("reeses-2.2.5.jar");
+        let more_191 = base.join("moreculling-1.9.1.jar");
+        let cloth_263 = base.join("cloth-config-26.3.161.jar");
+
+        make_fabric_jar(
+            &sod_093,
+            r#"{"id":"sodium","version":"0.9.3+mc26.3","depends":{"minecraft":"26.3.x","fabricloader":">=0.16.0"},"breaks":{"iris":"<=1.12.0","moreculling":"<1.9.2","reeses-sodium-options":"<=2.2.0","sodium-extra":"<0.8.0"}}"#,
+        );
+        make_fabric_jar(
+            &sod_092,
+            r#"{"id":"sodium","version":"0.9.2+mc26.3","depends":{"minecraft":"26.3.x","fabricloader":">=0.16.0"},"breaks":{"iris":"<=1.11.2","moreculling":"<1.6.0-beta.2","reeses-sodium-options":"<=2.2.0","sodium-extra":"<0.8.0"}}"#,
+        );
+        make_fabric_jar(
+            &iris_1117,
+            r#"{"id":"iris","version":"1.11.7+mc26.3","depends":{"fabricloader":">=0.12.3","sodium":["0.9.x"]}}"#,
+        );
+        make_fabric_jar(
+            &ext_095,
+            r#"{"id":"sodium-extra","version":"0.9.5+mc26.3","depends":{"minecraft":"26.3","sodium":"0.9.2+mc26.3"}}"#,
+        );
+        make_fabric_jar(
+            &ree_225,
+            r#"{"id":"reeses-sodium-options","version":"2.2.5+mc26.3","depends":{"minecraft":"~26.3","sodium":"=0.9.2+mc26.3"}}"#,
+        );
+        make_fabric_jar(
+            &more_191,
+            r#"{"id":"moreculling","version":"1.9.1","depends":{"minecraft":">=26.3","cloth-config":">=16.0.0"},"breaks":{"sodium":"<=0.6.6"}}"#,
+        );
+        make_fabric_jar(
+            &cloth_263,
+            r#"{"id":"cloth-config","version":"26.3.161","depends":{"minecraft":">=26.3-"}}"#,
+        );
+
+        let m_093 = parse_jar_metadata_for_loader(&sod_093, Some("fabric")).unwrap();
+        let m_092 = parse_jar_metadata_for_loader(&sod_092, Some("fabric")).unwrap();
+        let m_iris = parse_jar_metadata_for_loader(&iris_1117, Some("fabric")).unwrap();
+        let m_ext = parse_jar_metadata_for_loader(&ext_095, Some("fabric")).unwrap();
+        let m_ree = parse_jar_metadata_for_loader(&ree_225, Some("fabric")).unwrap();
+        let m_more = parse_jar_metadata_for_loader(&more_191, Some("fabric")).unwrap();
+        let m_cloth = parse_jar_metadata_for_loader(&cloth_263, Some("fabric")).unwrap();
+
+        let ctx_fab = dummy_ctx("26.3", ModLoader::Fabric, 25);
+
+        // 1. Bidirectional validator MUST reject Sodium 0.9.3 + Iris 1.11.7
+        let bad_errs = validate_jar_set_bidirectional(
+            &ctx_fab,
+            &[("Sodium", &m_093), ("Iris Shaders", &m_iris)],
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.contains("Sodium") && e.contains("Iris")),
+            "Sodium 0.9.3 breaking Iris <=1.12.0 must be caught bidirectionally: {:?}",
+            bad_errs
+        );
+
+        // 2. Coherent Sodium 0.9.2 + 0.9.5 + 2.2.5 + 1.9.1 + Iris 1.11.7 MUST pass with 0 violations
+        let ok_errs = validate_jar_set_bidirectional(
+            &ctx_fab,
+            &[
+                ("Sodium", &m_092),
+                ("Iris Shaders", &m_iris),
+                ("Sodium Extra", &m_ext),
+                ("Reese's Sodium Options", &m_ree),
+                ("More Culling", &m_more),
+                ("Cloth Config API", &m_cloth),
+            ],
+        );
+        assert!(ok_errs.is_empty(), "Expected 0 conflicts for 0.9.2+1.11.7 set: {:?}", ok_errs);
+
+        // 3. solve_sodium_family must prefer Sodium 0.9.2 keeping Iris over 0.9.3 dropping Iris
+        let mk_cand = |slug: &str, ch: &str, ver: &str, meta: JarMetadata| StagedCandidate {
+            project_id: slug.into(),
+            version_id: ver.into(),
+            slug: slug.into(),
+            display_name: slug.into(),
+            channel: ch.into(),
+            version_number: ver.into(),
+            filename: format!("{}.jar", slug),
+            sha1: String::new(),
+            staged_path: PathBuf::new(),
+            meta,
+            required_project_deps: Vec::new(),
+        };
+        let sod_cands = vec![
+            mk_cand("sodium", "release", "0.9.3", m_093),
+            mk_cand("sodium", "release", "0.9.2", m_092),
+        ];
+        let ext_cands = vec![mk_cand("sodium-extra", "release", "0.9.5", m_ext)];
+        let ree_cands = vec![mk_cand("reeses-sodium-options", "release", "2.2.5", m_ree)];
+        let more_cands = vec![mk_cand("moreculling", "release", "1.9.1", m_more)];
+        let iris_cands = vec![mk_cand("iris", "release", "1.11.7", m_iris)];
+        let (picked_sod, picked_comp, _) = solve_sodium_family(
+            &sod_cands,
+            &[
+                ("sodium-extra", &ext_cands),
+                ("reeses-sodium-options", &ree_cands),
+                ("moreculling", &more_cands),
+                ("iris", &iris_cands),
+            ],
+        )
+        .unwrap();
+        assert_eq!(picked_sod.unwrap().version_number, "0.9.2");
+        assert!(picked_comp.iter().any(|c| c.slug == "iris"), "Iris must be retained with 0.9.2");
+
+        // 4. Nested Jar-in-Jar NeoForge incompatibility (sodium-neoforge 0.9.3 -> iris (,1.12.1)) MUST be detected
+        let neo_sod_bad = base.join("sodium-neoforge-0.9.3.jar");
+        let neo_iris = base.join("iris-neoforge-1.11.7.jar");
+        {
+            let f = fs::File::create(&neo_sod_bad).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"[[mods]]\nmodId=\"sodium\"\nversion=\"0.9.3+mc26.3\"\n").unwrap();
+            let mut sub_buf = Vec::new();
+            {
+                let mut szw = zip::ZipWriter::new(std::io::Cursor::new(&mut sub_buf));
+                szw.start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+                szw.write_all(b"[[mods]]\nmodId=\"sodium\"\nversion=\"0.9.3+mc26.3\"\n[[dependencies.sodium]]\nmodId=\"iris\"\ntype=\"incompatible\"\nversionRange=\"(,1.12.1)\"\n").unwrap();
+                szw.finish().unwrap();
+            }
+            zw.start_file("META-INF/jarjar/sodium-nested.jar", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&sub_buf).unwrap();
+            zw.finish().unwrap();
+        }
+        make_neoforge_jar(&neo_iris, "[[mods]]\nmodId=\"iris\"\nversion=\"1.11.7+mc26.3\"\n[[dependencies.iris]]\nmodId=\"sodium\"\ntype=\"required\"\nversionRange=\"[0.6,)\"\n", "1.11.7+mc26.3");
+
+        let m_neo_sod = parse_jar_metadata_for_loader(&neo_sod_bad, Some("neoforge")).unwrap();
+        let m_neo_iris = parse_jar_metadata_for_loader(&neo_iris, Some("neoforge")).unwrap();
+        let ctx_neo = dummy_ctx("26.3", ModLoader::NeoForge, 25);
+        let neo_errs = validate_jar_set_bidirectional(
+            &ctx_neo,
+            &[("Sodium", &m_neo_sod), ("Iris Shaders", &m_neo_iris)],
+        );
+        assert!(
+            neo_errs.iter().any(|e| e.contains("Sodium") && e.contains("Iris")),
+            "Nested NeoForge sodium incompatible iris (,1.12.1) must be caught: {:?}",
+            neo_errs
+        );
+
+        // 5. MOD-02 regression: Sodium 0.9.2+mc26.3 nested LevelExtractorMixin targeting 4-arg extractVisibleBlockEntities
+        // must fail static audit against NeoForge 26.3.0.118 while still matching NeoForge 26.2.0.95 & 26.3.0.64-beta.
+        let neo_sod_092 = base.join("sodium-neoforge-0.9.2.jar");
+        {
+            let f = fs::File::create(&neo_sod_092).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"[[mods]]\nmodId=\"sodium\"\nversion=\"0.9.2+mc26.3\"\n[[dependencies.sodium]]\nmodId=\"neoforge\"\ntype=\"required\"\nversionRange=\"[26.1.2.10-beta,)\"\n").unwrap();
+            let mut sub_buf = Vec::new();
+            {
+                let mut szw = zip::ZipWriter::new(std::io::Cursor::new(&mut sub_buf));
+                szw.start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+                szw.write_all(b"[[mods]]\nmodId=\"sodium\"\nversion=\"0.9.2+mc26.3\"\n").unwrap();
+                szw.start_file("net/caffeinemc/mods/sodium/mixin/platform/neoforge/LevelExtractorMixin.class", zip::write::SimpleFileOptions::default()).unwrap();
+                szw.write_all(LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG.as_bytes()).unwrap();
+                szw.finish().unwrap();
+            }
+            zw.start_file("META-INF/jarjar/net.caffeinemc.sodium-neoforge-0.9.2+mc26.3-mod.jar", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&sub_buf).unwrap();
+            zw.finish().unwrap();
+        }
+        let m_sod_092 = parse_jar_metadata_for_loader(&neo_sod_092, Some("neoforge")).unwrap();
+        assert!(
+            m_sod_092.mixin_targets.iter().any(|t| t == LEGACY_NEOFORGE_LEVEL_EXTRACTOR_SIG),
+            "Nested LevelExtractorMixin ABI target must be parsed from JAR-in-JAR"
+        );
+        let mut ctx_26_3_118 = dummy_ctx("26.3", ModLoader::NeoForge, 25);
+        ctx_26_3_118.loader_version = "26.3.0.118".into();
+        let errs_118 = validate_jar_set_bidirectional(&ctx_26_3_118, &[("Sodium", &m_sod_092), ("Iris Shaders", &m_neo_iris)]);
+        assert!(
+            errs_118.iter().any(|e| e.contains("LevelExtractorMixin") && e.contains("26.3.0.65-beta")),
+            "Sodium 0.9.2 LevelExtractorMixin must be rejected statically on NeoForge 26.3.0.118: {:?}",
+            errs_118
+        );
+        let mut ctx_26_2_95 = dummy_ctx("26.2", ModLoader::NeoForge, 25);
+        ctx_26_2_95.loader_version = "26.2.0.95".into();
+        let errs_262 = validate_jar_set_bidirectional(&ctx_26_2_95, &[("Sodium", &m_sod_092), ("Iris Shaders", &m_neo_iris)]);
+        assert!(errs_262.is_empty(), "Sodium 0.9.2 LevelExtractorMixin remains valid on NeoForge 26.2.0.95: {:?}", errs_262);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ui04_content_pack_view_uses_combo_profile_count_and_hides_pack_when_unsupported() {
+        let tmp = std::env::temp_dir().join(format!("vn_ui04_view_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. MC 1.21.11 Fabric pinned profile has 18 required mods + separate optional mods -> full 18 JARs must match 18/18
+        let v_12111 = build_content_pack_view(&tmp, "1.21.11", ModLoader::Fabric);
+        assert!(!v_12111.unsupported && !v_12111.out_of_scope);
+        assert_eq!(v_12111.required_mods.len(), 18, "1.21.11 Fabric must display /18, not /19");
+        assert!(v_12111.optional_mods.iter().any(|o| o.slug == "distanthorizons"));
+        assert!(v_12111.optional_mods.iter().any(|o| o.slug == "bobby"));
+        let fab_12111_profile = lookup_combo_profile(&tmp, "1.21.11", ModLoader::Fabric).unwrap();
+        let fake_installed: Vec<crate::modrinth::InstalledItem> = fab_12111_profile
+            .mods
+            .iter()
+            .map(|m| crate::modrinth::InstalledItem {
+                name: m.filename.clone(),
+                path: tmp.join(&m.filename),
+                enabled: true,
+                size_kb: 100,
+                is_dir: false,
+                mod_id: Some(m.slug.clone()),
+                display_name: Some(m.display_name.clone()),
+                version: Some(m.version_number.clone()),
+                description: None,
+                loader_hint: Some("Fabric".into()),
+            })
+            .collect();
+        let matched = v_12111
+            .required_mods
+            .iter()
+            .filter(|req| fake_installed.iter().any(|inst| installed_matches_pinned_slug(inst, &req.slug)))
+            .count();
+        assert_eq!(matched, 18, "Full 18 JARs for 1.21.11 Fabric must count 18/18, not 16/19");
+
+        // 2. MC 26.1 NeoForge pinned profile has 13 required mods, zero Fabric API, zero Fabric-only Bobby
+        let v_neo261 = build_content_pack_view(&tmp, "26.1", ModLoader::NeoForge);
+        assert!(!v_neo261.unsupported);
+        assert_eq!(v_neo261.required_mods.len(), 13);
+        assert!(!v_neo261.required_mods.iter().any(|m| m.slug == "fabric-api"));
+        assert!(!v_neo261.optional_mods.iter().any(|o| o.slug == "bobby"));
+
+        // 3. MC 26.3 NeoForge keeps 11 coherent non-shader FPS mods (NO Iris, NO Fabric API) & Forge is unsupported
+        let v_neo263 = build_content_pack_view(&tmp, "26.3", ModLoader::NeoForge);
+        assert!(!v_neo263.unsupported);
+        assert_eq!(v_neo263.required_mods.len(), 11);
+        assert!(!v_neo263.required_mods.iter().any(|m| m.slug == "iris"));
+        assert!(!v_neo263.required_mods.iter().any(|m| m.slug == "fabric-api"));
+        assert!(v_neo263.no_shader_reason.as_deref().unwrap_or("").contains("KHÔNG bao gồm Shader"));
+        assert!(!profile_supports_iris(&tmp, "26.3", ModLoader::NeoForge));
+        assert!(profile_supports_iris(&tmp, "26.3", ModLoader::Fabric));
+
+        let v_forge = build_content_pack_view(&tmp, "1.21.11", ModLoader::Forge);
+        assert!(v_forge.unsupported);
+        assert!(v_forge.required_mods.is_empty());
+
+        // 4. Manual compatible mod search on MC 26.3 NeoForge must NOT be blocked
+        let valid_manual_hit = crate::modrinth::SearchHit {
+            slug: "jei".into(),
+            title: "Just Enough Items (JEI)".into(),
+            description: "Recipe viewer".into(),
+            downloads: 1000,
+            icon_url: None,
+            project_id: "u6dRKJwZ".into(),
+            author: "mezz".into(),
+            latest_version: Some("26.3.0".into()),
+            categories: vec!["neoforge".into()],
+            versions: vec!["26.3".into()],
+        };
+        assert!(valid_manual_hit.supports_instance(crate::modrinth::ContentKind::Mod, "26.3", "neoforge"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

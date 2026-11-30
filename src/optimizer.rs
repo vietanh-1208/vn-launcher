@@ -218,30 +218,101 @@ pub fn ensure_distant_horizons_render_distance(game_dir: &Path) -> Result<bool, 
     Ok(changed)
 }
 
-/// JVM arguments tuned per hardware tier (Low / Balanced / High), automatically enabling
-/// Generational ZGC when Distant Horizons is installed on Java 21+.
+/// JVM arguments helper preserving explicit user GC choices (`use_zgc` is opt-in only).
 pub fn build_jvm_args_for_dir(
     instance: &InstanceConfig,
-    game_dir: &Path,
+    _game_dir: &Path,
     java_major: u32,
     natives_dir: &Path,
     hw: &HardwareInfo,
 ) -> Vec<String> {
-    if !instance.use_zgc && java_major >= 21 && has_distant_horizons_mod(game_dir) {
-        let mut tuned = instance.clone();
-        tuned.use_zgc = true;
-        return build_jvm_args(&tuned, java_major, natives_dir, hw);
-    }
     build_jvm_args(instance, java_major, natives_dir, hw)
 }
 
-/// JVM arguments tuned per hardware tier (Low / Balanced / High).
+/// Splits user-supplied JVM flags honoring quoted tokens (`"..."` and `'...'`) so paths with spaces aren't torn apart.
+pub fn split_jvm_args_quoted(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_gc_selector_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-XX:+UseG1GC"
+            | "-XX:+UseZGC"
+            | "-XX:+UseSerialGC"
+            | "-XX:+UseParallelGC"
+            | "-XX:+UseParallelOldGC"
+            | "-XX:+UseShenandoahGC"
+            | "-XX:+UseConcMarkSweepGC"
+            | "-XX:+UseEpsilonGC"
+    )
+}
+
+fn is_flag_incompatible_with_java(arg: &str, java_major: u32) -> bool {
+    if java_major >= 23 && arg == "-XX:+ZGenerational" {
+        return true;
+    }
+    if java_major >= 17
+        && matches!(
+            arg,
+            "-XX:+UseConcMarkSweepGC"
+                | "-XX:+CMSIncrementalMode"
+                | "-XX:+AggressiveOpts"
+                | "-XX:+UseBiasedLocking"
+        )
+    {
+        return true;
+    }
+    if java_major <= 8
+        && (arg.starts_with("--add-")
+            || arg.starts_with("--enable-native-access")
+            || arg == "-XX:+UseZGC"
+            || arg == "-XX:+ZGenerational")
+    {
+        return true;
+    }
+    false
+}
+
+/// JVM arguments tuned per hardware tier (Low / Balanced / High), guarding against duplicate GCs,
+/// version-removed JVM options (e.g. Java 25 `-XX:+ZGenerational`), and broken quoted paths.
 pub fn build_jvm_args(
     instance: &InstanceConfig,
     java_major: u32,
     natives_dir: &Path,
     hw: &HardwareInfo,
 ) -> Vec<String> {
+    let custom_parts: Vec<String> = split_jvm_args_quoted(&instance.custom_jvm_args)
+        .into_iter()
+        .filter(|a| !is_flag_incompatible_with_java(a, java_major))
+        .collect();
+    let custom_has_xmx = custom_parts.iter().any(|a| a.starts_with("-Xmx"));
+    let custom_has_xms = custom_parts.iter().any(|a| a.starts_with("-Xms"));
+    let custom_has_gc = custom_parts.iter().any(|a| is_gc_selector_flag(a));
+
     let ram = instance.ram_mb.max(1024);
     let eff = resolve_profile(instance.optimization_profile, hw);
     let xms = match eff {
@@ -249,61 +320,80 @@ pub fn build_jvm_args(
         EffectiveProfile::Balanced => ram.min(1024),
         EffectiveProfile::High => ram.min(2048),
     };
-    let mut args = vec![format!("-Xmx{}M", ram), format!("-Xms{}M", xms)];
+    let mut args = Vec::new();
+    if !custom_has_xmx {
+        args.push(format!("-Xmx{}M", ram));
+    }
+    if !custom_has_xms {
+        args.push(format!("-Xms{}M", xms));
+    }
     #[cfg(target_os = "macos")]
     {
         args.push("-XstartOnFirstThread".into());
     }
 
-    if instance.use_zgc && java_major >= 21 {
-        args.push("-XX:+UseZGC".into());
-        if java_major < 23 {
-            args.push("-XX:+ZGenerational".into());
-        }
-    } else {
-        let tier_flags: &[&str] = match eff {
-            EffectiveProfile::Low => &[
+    if !custom_has_gc {
+        if instance.use_zgc && java_major >= 21 {
+            args.push("-XX:+UseZGC".into());
+            if java_major < 23 {
+                args.push("-XX:+ZGenerational".into());
+            }
+        } else if java_major <= 8 {
+            // Safe Java 8 G1GC baseline only: never inject Java 9+/17+/21+ flags onto legacy MC (1.8.9..1.16.5)
+            for a in [
                 "-XX:+UseG1GC",
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:+DisableExplicitGC",
                 "-XX:MaxGCPauseMillis=50",
-                "-XX:+UnlockExperimentalVMOptions",
-                "-XX:+DisableExplicitGC",
-                "-XX:G1HeapWastePercent=5",
-                "-XX:+AlwaysActAsServerClassMachine",
-                "-XX:+UseStringDeduplication",
-            ],
-            EffectiveProfile::Balanced => &[
-                "-XX:+UseG1GC",
-                "-XX:+UnlockExperimentalVMOptions",
-                "-XX:+DisableExplicitGC",
-                "-XX:G1NewSizePercent=20",
-                "-XX:G1ReservePercent=20",
                 "-XX:G1HeapRegionSize=8M",
-                "-XX:MaxGCPauseMillis=100",
-                "-XX:+PerfDisableSharedMem",
-                "-XX:+AlwaysActAsServerClassMachine",
-                "-XX:+UseStringDeduplication",
-            ],
-            EffectiveProfile::High => &[
-                "-XX:+UseG1GC",
-                "-XX:+ParallelRefProcEnabled",
-                "-XX:MaxGCPauseMillis=30",
-                "-XX:+UnlockExperimentalVMOptions",
-                "-XX:+DisableExplicitGC",
-                "-XX:G1NewSizePercent=30",
-                "-XX:G1MaxNewSizePercent=40",
-                "-XX:G1HeapRegionSize=8M",
-                "-XX:G1ReservePercent=20",
-                "-XX:G1HeapWastePercent=5",
-                "-XX:+PerfDisableSharedMem",
-                "-XX:+AlwaysActAsServerClassMachine",
-                "-XX:+UseStringDeduplication",
-            ],
-        };
-        for a in tier_flags {
-            args.push((*a).into());
-        }
-        if eff == EffectiveProfile::High && hw.ram_mb >= 15_360 {
-            args.push("-XX:+AlwaysPreTouch".into());
+            ] {
+                args.push(a.into());
+            }
+        } else {
+            let tier_flags: &[&str] = match eff {
+                EffectiveProfile::Low => &[
+                    "-XX:+UseG1GC",
+                    "-XX:MaxGCPauseMillis=50",
+                    "-XX:+UnlockExperimentalVMOptions",
+                    "-XX:+DisableExplicitGC",
+                    "-XX:G1HeapWastePercent=5",
+                    "-XX:+AlwaysActAsServerClassMachine",
+                    "-XX:+UseStringDeduplication",
+                ],
+                EffectiveProfile::Balanced => &[
+                    "-XX:+UseG1GC",
+                    "-XX:+UnlockExperimentalVMOptions",
+                    "-XX:+DisableExplicitGC",
+                    "-XX:G1NewSizePercent=20",
+                    "-XX:G1ReservePercent=20",
+                    "-XX:G1HeapRegionSize=8M",
+                    "-XX:MaxGCPauseMillis=100",
+                    "-XX:+PerfDisableSharedMem",
+                    "-XX:+AlwaysActAsServerClassMachine",
+                    "-XX:+UseStringDeduplication",
+                ],
+                EffectiveProfile::High => &[
+                    "-XX:+UseG1GC",
+                    "-XX:+ParallelRefProcEnabled",
+                    "-XX:MaxGCPauseMillis=30",
+                    "-XX:+UnlockExperimentalVMOptions",
+                    "-XX:+DisableExplicitGC",
+                    "-XX:G1NewSizePercent=30",
+                    "-XX:G1MaxNewSizePercent=40",
+                    "-XX:G1HeapRegionSize=8M",
+                    "-XX:G1ReservePercent=20",
+                    "-XX:G1HeapWastePercent=5",
+                    "-XX:+PerfDisableSharedMem",
+                    "-XX:+AlwaysActAsServerClassMachine",
+                    "-XX:+UseStringDeduplication",
+                ],
+            };
+            for a in tier_flags {
+                args.push((*a).into());
+            }
+            if eff == EffectiveProfile::High && hw.ram_mb >= 15_360 {
+                args.push("-XX:+AlwaysPreTouch".into());
+            }
         }
     }
     if java_major >= 21 {
@@ -313,11 +403,13 @@ pub fn build_jvm_args(
     let natives = natives_dir.to_string_lossy();
     args.push(format!("-Djava.library.path={}", natives));
     args.push(format!("-Dorg.lwjgl.librarypath={}", natives));
-    args.push("-Dminecraft.launcher.brand=VN-Launcher-by-Vanh".into());
-    args.push("-Dminecraft.launcher.version=2.2.0".into());
+    args.push(format!("-Dminecraft.launcher.brand={}", crate::branding::jvm_launcher_brand()));
+    args.push(format!("-Dminecraft.launcher.version={}", crate::updater::APP_VERSION));
 
-    for part in instance.custom_jvm_args.split_whitespace() {
-        args.push(part.to_string());
+    for part in custom_parts {
+        if !args.contains(&part) {
+            args.push(part);
+        }
     }
     args
 }
@@ -569,7 +661,7 @@ pub fn apply_offline_skin(game_dir: &Path, username: &str, skin_src: &Path) -> R
 
     let cfg_path = csl_dir.join("CustomSkinLoader.json");
     let should_write = fs::read_to_string(&cfg_path)
-        .map(|s| !s.contains("\"LocalSkin\""))
+        .map(|s| !s.contains("\"LocalSkin\"") || !s.contains("\"ElyBy\""))
         .unwrap_or(true);
     if should_write {
         let cfg = serde_json::json!({
@@ -579,11 +671,51 @@ pub fn apply_offline_skin(game_dir: &Path, username: &str, skin_src: &Path) -> R
             "forceLoadAllTextures": true,
             "loadlist": [
                 { "name": "LocalSkin", "type": "Legacy", "checkPNG": false, "skin": "LocalSkin/skins/{USERNAME}.png", "model": "auto" },
+                { "name": "ElyBy", "type": "ElyByAPI", "root": "https://skinsystem.ely.by/textures/" },
                 { "name": "Mojang", "type": "MojangAPI" },
                 { "name": "LittleSkin", "type": "CustomSkinAPI", "root": "https://littleskin.cn/csl/" }
             ]
         });
         let _ = fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+    }
+    Ok(())
+}
+
+/// Configures CustomSkinLoader so Ely.by skins & capes load reliably in singleplayer
+/// and on offline-mode / cracked multiplayer servers (`online-mode=false`), using
+/// `ElyByAPI` primary lookup and an optional local cached skin PNG fallback.
+pub fn configure_elyby_skin_loader(
+    game_dir: &Path,
+    username: &str,
+    cached_skin: Option<&Path>,
+) -> Result<(), String> {
+    let csl_dir = game_dir.join("CustomSkinLoader");
+    let skins_dir = csl_dir.join("LocalSkin").join("skins");
+    fs::create_dir_all(&skins_dir).map_err(|e| e.to_string())?;
+    if let Some(src) = cached_skin {
+        if src.exists() {
+            let _ = fs::copy(src, skins_dir.join(format!("{}.png", username)));
+        }
+    }
+    let cfg_path = csl_dir.join("CustomSkinLoader.json");
+    let should_write = fs::read_to_string(&cfg_path)
+        .map(|s| !s.contains("\"ElyBy\""))
+        .unwrap_or(true);
+    if should_write {
+        let cfg = serde_json::json!({
+            "enable": true,
+            "enableDynamicSkull": true,
+            "enableTransparentSkin": true,
+            "forceLoadAllTextures": true,
+            "loadlist": [
+                { "name": "ElyBy", "type": "ElyByAPI", "root": "https://skinsystem.ely.by/textures/" },
+                { "name": "Mojang", "type": "MojangAPI" },
+                { "name": "LocalSkin", "type": "Legacy", "checkPNG": false, "skin": "LocalSkin/skins/{USERNAME}.png", "model": "auto" },
+                { "name": "LittleSkin", "type": "CustomSkinAPI", "root": "https://littleskin.cn/csl/" }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -697,6 +829,25 @@ mod tests {
         let high_args = build_jvm_args(&inst, 21, &natives, &high_hw);
         assert!(high_args.iter().any(|a| a == "-XX:MaxGCPauseMillis=30"));
         assert!(high_args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
+        assert!(high_args.iter().any(|a| a == "--enable-native-access=ALL-UNNAMED"));
+
+        // Java 8 (e.g. MC 1.12.2 / 1.16.5) must NEVER receive Java 9+/17+/21+ flags
+        let old_inst = InstanceConfig::new("Old", "1.12.2", ModLoader::Vanilla);
+        let j8_args = build_jvm_args(&old_inst, 8, &natives, &high_hw);
+        assert!(!j8_args.iter().any(|a| a.contains("AlwaysActAsServerClassMachine")));
+        assert!(!j8_args.iter().any(|a| a.contains("--enable-native-access")));
+        assert!(!j8_args.iter().any(|a| a.contains("UseZGC")));
+
+        // Java 25: custom quoted paths & conflicting GCs/removed ZGenerational must not corrupt launch
+        let mut j25_inst = InstanceConfig::new("Java25Custom", "26.3", ModLoader::Fabric);
+        j25_inst.use_zgc = true;
+        j25_inst.custom_jvm_args = r#"-Dvn.test="D:\Trò chơi\Folder Space" -XX:+UseSerialGC -XX:+ZGenerational"#.into();
+        let j25_args = build_jvm_args(&j25_inst, 25, &natives, &high_hw);
+        assert!(j25_args.contains(&"-Dvn.test=D:\\Trò chơi\\Folder Space".to_string()));
+        assert!(j25_args.contains(&"-XX:+UseSerialGC".to_string()));
+        assert!(!j25_args.contains(&"-XX:+UseG1GC".to_string()), "Must not emit conflicting GC alongside user GC");
+        assert!(!j25_args.contains(&"-XX:+UseZGC".to_string()), "Must not emit UseZGC alongside user UseSerialGC");
+        assert!(!j25_args.contains(&"-XX:+ZGenerational".to_string()), "Java 25 must never receive removed -XX:+ZGenerational");
     }
 
     #[test]
@@ -727,12 +878,18 @@ mod tests {
         fs::write(dir.join("mods").join("DistantHorizons-2.3.2-b-1.21.1.jar"), b"dummy").unwrap();
         assert!(has_distant_horizons_mod(&dir));
 
-        let inst = InstanceConfig::new("DH", "1.21.1", crate::config::ModLoader::Fabric);
+        let mut inst = InstanceConfig::new("DH", "1.21.1", crate::config::ModLoader::Fabric);
         let hw = HardwareInfo { ram_mb: 16384, has_dedicated_gpu: true, ..Default::default() };
-        let args = build_jvm_args_for_dir(&inst, &dir, 21, Path::new("natives"), &hw);
-        assert!(args.iter().any(|a| a == "-XX:+UseZGC"));
-        assert!(args.iter().any(|a| a == "-XX:+ZGenerational"));
-        assert!(!args.iter().any(|a| a == "-XX:+UseG1GC"));
+        // Presence of Distant Horizons must NEVER silently override user GC settings
+        let args_default = build_jvm_args_for_dir(&inst, &dir, 21, Path::new("natives"), &hw);
+        assert!(!args_default.iter().any(|a| a == "-XX:+UseZGC"), "DH must not silently force ZGC");
+        assert!(args_default.iter().any(|a| a == "-XX:+UseG1GC"));
+        // Explicit user opt-in to ZGC works cleanly
+        inst.use_zgc = true;
+        let args_zgc = build_jvm_args_for_dir(&inst, &dir, 21, Path::new("natives"), &hw);
+        assert!(args_zgc.iter().any(|a| a == "-XX:+UseZGC"));
+        assert!(args_zgc.iter().any(|a| a == "-XX:+ZGenerational"));
+        assert!(!args_zgc.iter().any(|a| a == "-XX:+UseG1GC"));
 
         // renderDistance > 12 -> lowered to 8
         fs::write(dir.join("options.txt"), "renderDistance:20\nsimulationDistance:8\n").unwrap();
@@ -750,6 +907,31 @@ mod tests {
         fs::write(dir.join("options.txt"), "maxFps:260\n").unwrap();
         assert!(ensure_distant_horizons_render_distance(&dir).unwrap());
         assert!(fs::read_to_string(dir.join("options.txt")).unwrap().contains("renderDistance:8"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_configure_elyby_skin_loader_and_upgrade() {
+        let dir = std::env::temp_dir().join(format!("vn_test_ely_csl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_png = dir.join("cached_ely.png");
+        fs::write(&fake_png, b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+
+        // Simulate an older CustomSkinLoader.json without ElyBy entry
+        let csl_dir = dir.join("CustomSkinLoader");
+        fs::create_dir_all(&csl_dir).unwrap();
+        fs::write(csl_dir.join("CustomSkinLoader.json"), r#"{"loadlist":[{"name":"Mojang","type":"MojangAPI"}]}"#).unwrap();
+
+        configure_elyby_skin_loader(&dir, "TestEly", Some(&fake_png)).unwrap();
+
+        let raw = fs::read_to_string(csl_dir.join("CustomSkinLoader.json")).unwrap();
+        assert!(raw.contains("\"ElyBy\""), "Must inject ElyBy entry");
+        assert!(raw.contains("\"ElyByAPI\""), "Must use ElyByAPI loader type");
+        assert!(raw.contains("https://skinsystem.ely.by/textures/"));
+        assert!(csl_dir.join("LocalSkin").join("skins").join("TestEly.png").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

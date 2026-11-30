@@ -154,10 +154,31 @@ impl InstanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl ThemeMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThemeMode::Light => "Sáng",
+            ThemeMode::Dark => "Tối",
+            ThemeMode::System => "Theo hệ thống",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     #[serde(default)]
     pub config_version: u32,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     /// Legacy field (migrated into the account store)
     #[serde(default)]
     pub username: String,
@@ -197,6 +218,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             config_version: CONFIG_VERSION,
+            theme_mode: ThemeMode::System,
             username: String::new(),
             portable_mode: false,
             custom_data_dir: String::new(),
@@ -204,8 +226,8 @@ impl Default for LauncherConfig {
             selected_instance_id: String::new(),
             instances: Vec::new(),
             saved_servers: vec![ServerEntry {
-                name: "NGV SMP".into(),
-                address: "ngvsmp.asia:25616".into(),
+                name: crate::branding::pinned_server_name(),
+                address: crate::branding::pinned_server_address(),
             }],
             minimize_on_play: false,
             show_snapshots: false,
@@ -282,8 +304,37 @@ impl LauncherConfig {
             cfg.config_version = CONFIG_VERSION;
         }
         cfg.migrate_readable_folder_names();
+        cfg.ensure_pinned_server_first();
         let _ = cfg.save();
         cfg
+    }
+
+    /// Always pins the official server at index 0 and deduplicates any clones.
+    pub fn ensure_pinned_server_first(&mut self) {
+        let pinned_name = crate::branding::pinned_server_name();
+        let pinned_addr = crate::branding::pinned_server_address();
+        self.saved_servers
+            .retain(|s| !crate::branding::is_pinned_server_address(&s.address));
+        self.saved_servers.insert(
+            0,
+            ServerEntry {
+                name: pinned_name,
+                address: pinned_addr,
+            },
+        );
+    }
+
+    /// Removes a user-added server entry, refusing removal of index 0 or the official pinned server.
+    pub fn remove_user_server(&mut self, index: usize) -> bool {
+        self.ensure_pinned_server_first();
+        if index == 0 || index >= self.saved_servers.len() {
+            return false;
+        }
+        if crate::branding::is_pinned_server_address(&self.saved_servers[index].address) {
+            return false;
+        }
+        self.saved_servers.remove(index);
+        true
     }
 
     pub fn unique_folder_id(&self, name: &str, mc_version: &str, loader: ModLoader, ignore_id: Option<&str>) -> String {
@@ -335,7 +386,25 @@ impl LauncherConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let pinned_name = crate::branding::pinned_server_name();
+        let pinned_addr = crate::branding::pinned_server_address();
+        let needs_fix = self
+            .saved_servers
+            .first()
+            .map(|s| s.name != pinned_name || !s.address.eq_ignore_ascii_case(&pinned_addr))
+            .unwrap_or(true)
+            || self
+                .saved_servers
+                .iter()
+                .skip(1)
+                .any(|s| crate::branding::is_pinned_server_address(&s.address));
+        let json = if needs_fix {
+            let mut canonical = self.clone();
+            canonical.ensure_pinned_server_first();
+            serde_json::to_string_pretty(&canonical).map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_string_pretty(self).map_err(|e| e.to_string())?
+        };
         fs::write(Self::config_file_path(), json).map_err(|e| e.to_string())
     }
 
@@ -442,5 +511,136 @@ mod tests {
     fn test_ram_bounds() {
         assert!(max_ram_mb() >= 1536);
         assert!(recommended_ram_mb() <= max_ram_mb());
+    }
+
+    #[test]
+    fn test_v25x_to_v260_migration_preserves_accounts_instances_saves_and_settings() {
+        let legacy_v251_json = r#"{
+            "config_version": 2,
+            "username": "LegacyPlayer",
+            "portable_mode": false,
+            "custom_data_dir": "D:\\Games\\VNData",
+            "custom_java_path": "",
+            "selected_instance_id": "nightfall-forge",
+            "instances": [
+                {
+                    "id": "nightfall-forge",
+                    "name": "Nightfall",
+                    "mc_version": "1.20.1",
+                    "loader": "Forge",
+                    "ram_mb": 6144,
+                    "lod_render_distance": 128,
+                    "use_zgc": false,
+                    "custom_jvm_args": "",
+                    "java_path": "",
+                    "quick_join_server": "",
+                    "window_width": 1280,
+                    "window_height": 720,
+                    "fullscreen": false,
+                    "custom_game_dir": "",
+                    "optimization_profile": "High"
+                },
+                {
+                    "id": "modern-fabric",
+                    "name": "Survival 1.21.11",
+                    "mc_version": "1.21.11",
+                    "loader": "Fabric"
+                }
+            ],
+            "saved_servers": [
+                { "name": "NGV SMP", "address": "ngvsmp.asia:25616" }
+            ],
+            "minimize_on_play": true,
+            "show_snapshots": false,
+            "ms_client_id": "11111111-2222-3333-4444-555555555555"
+        }"#;
+        let migrated: LauncherConfig = serde_json::from_str(legacy_v251_json).unwrap();
+        assert_eq!(migrated.theme_mode, ThemeMode::System);
+        assert_eq!(migrated.selected_instance_id, "nightfall-forge");
+        assert_eq!(migrated.instances.len(), 2);
+        assert_eq!(migrated.instances[0].loader, ModLoader::Forge);
+        assert_eq!(migrated.instances[0].ram_mb, 6144);
+        assert_eq!(migrated.instances[1].mc_version, "1.21.11");
+        assert_eq!(migrated.custom_data_dir, "D:\\Games\\VNData");
+        assert!(migrated.minimize_on_play);
+        assert_eq!(migrated.saved_servers[0].address, "ngvsmp.asia:25616");
+
+        let legacy_accounts_json = r#"{
+            "active_id": "acc1",
+            "accounts": [
+                {
+                    "id": "acc1",
+                    "username": "Vanh25",
+                    "kind": "Offline",
+                    "uuid": "00000000-0000-3000-8000-000000000001",
+                    "offline_skin": "C:\\Users\\Vanh\\AppData\\Roaming\\VNLauncher\\skins\\Vanh25.png"
+                }
+            ]
+        }"#;
+        let store: crate::auth::AccountStore = serde_json::from_str(legacy_accounts_json).unwrap();
+        assert_eq!(store.active_id.as_deref(), Some("acc1"));
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts[0].username, "Vanh25");
+        assert!(store.accounts[0].offline_skin.ends_with("Vanh25.png"));
+    }
+
+    #[test]
+    fn test_clean_fresh_install_config_has_empty_state() {
+        let default_cfg = LauncherConfig::default();
+        assert!(default_cfg.instances.is_empty());
+        assert!(default_cfg.selected_instance_id.is_empty());
+        assert!(default_cfg.username.is_empty());
+
+        // Matches initial config JSON written by installer_wizard.cs on clean systems
+        let installer_init_json = r#"{
+  "config_version": 2,
+  "username": "",
+  "portable_mode": false,
+  "custom_data_dir": "",
+  "custom_java_path": "",
+  "selected_instance_id": "",
+  "instances": [],
+  "saved_servers": [],
+  "minimize_on_play": false,
+  "show_snapshots": false,
+  "ms_client_id": ""
+}"#;
+        let parsed: LauncherConfig = serde_json::from_str(installer_init_json).unwrap();
+        assert!(parsed.instances.is_empty());
+        assert!(parsed.selected_instance_id.is_empty());
+        assert!(parsed.saved_servers.is_empty());
+
+        let empty_accounts = crate::auth::AccountStore::default();
+        assert!(empty_accounts.accounts.is_empty());
+        assert!(empty_accounts.active_id.is_none());
+    }
+
+    #[test]
+    fn test_pinned_server_always_first_and_non_deletable() {
+        let mut cfg = LauncherConfig::default();
+        cfg.saved_servers = vec![
+            ServerEntry {
+                name: "Other Server".into(),
+                address: "play.example.com".into(),
+            },
+            ServerEntry {
+                name: "Tampered Name".into(),
+                address: "NGVSMP.ASIA:25616".into(),
+            },
+        ];
+        cfg.ensure_pinned_server_first();
+        assert_eq!(cfg.saved_servers[0].name, "NGV SMP");
+        assert_eq!(cfg.saved_servers[0].address, "ngvsmp.asia:25616");
+        assert_eq!(cfg.saved_servers.len(), 2);
+        assert_eq!(cfg.saved_servers[1].address, "play.example.com");
+
+        // Index 0 cannot be removed
+        assert!(!cfg.remove_user_server(0));
+        assert_eq!(cfg.saved_servers[0].address, "ngvsmp.asia:25616");
+
+        // Index 1 CAN be removed cleanly
+        assert!(cfg.remove_user_server(1));
+        assert_eq!(cfg.saved_servers.len(), 1);
+        assert_eq!(cfg.saved_servers[0].address, "ngvsmp.asia:25616");
     }
 }

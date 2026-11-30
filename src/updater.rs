@@ -6,8 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/vietanh-1208/vn-launcher/releases/latest";
+
+pub fn app_user_agent() -> String {
+    format!(
+        "VN-Launcher/{} ({})",
+        APP_VERSION,
+        crate::branding::author_name()
+    )
+}
 
 #[derive(Clone)]
 pub enum UpdateState {
@@ -45,8 +51,8 @@ pub fn spawn_update_check(state: Arc<Mutex<UpdateState>>, manual: bool) {
             return;
         };
         let resp = client
-            .get(GITHUB_LATEST_RELEASE_API)
-            .header("User-Agent", "VN-Launcher/2.0")
+            .get(crate::branding::github_releases_api_url())
+            .header("User-Agent", app_user_agent())
             .header("Accept", "application/vnd.github+json")
             .send();
         let Ok(r) = resp else {
@@ -107,7 +113,7 @@ pub fn start_self_update(url: String, state: Arc<Mutex<UpdateState>>, status: Ar
     #[cfg(not(windows))]
     {
         let _ = url;
-        crate::ui::open_url_in_browser("https://github.com/vietanh-1208/vn-launcher/releases/latest");
+        crate::ui::open_url_in_browser(&format!("{}/releases/latest", crate::branding::github_repo_url()));
         if let Ok(mut st) = status.lock() {
             *st = "Đã mở trang tải bản cập nhật mới trên trình duyệt.".into();
         }
@@ -129,7 +135,7 @@ pub fn start_self_update(url: String, state: Arc<Mutex<UpdateState>>, status: Ar
                 let client = mojang::build_http_client(120)?;
                 let mut resp = client
                     .get(&url)
-                    .header("User-Agent", "VN-Launcher/2.0")
+                    .header("User-Agent", app_user_agent())
                     .send()
                     .map_err(|e| e.to_string())?;
                 if !resp.status().is_success() {

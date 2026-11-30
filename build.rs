@@ -208,10 +208,154 @@ fn build_grp_icon(sizes: &[u32], dibs: &[Vec<u8>]) -> Vec<u8> {
     grp
 }
 
-/// Builds a minimal x86_64 COFF object file containing a `.rsrc` section with RT_ICON (3) and RT_GROUP_ICON (14).
-fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8]) -> Vec<u8> {
+/// Encodes a `&str` as null-terminated UTF-16LE bytes.
+fn utf16le_z(s: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity((s.len() + 1) * 2);
+    for u in s.encode_utf16() {
+        v.extend_from_slice(&u.to_le_bytes());
+    }
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v
+}
+
+fn align4(v: &mut Vec<u8>) {
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+}
+
+fn parse_ver_quad(ver: &str) -> (u16, u16, u16, u16) {
+    let mut parts = ver
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|s| s.parse::<u16>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(2),
+        parts.next().unwrap_or(6),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn build_version_string_entry(key: &str, value: &str) -> Vec<u8> {
+    let val_utf16 = utf16le_z(value);
+    let val_words = (val_utf16.len() / 2) as u16;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    buf.extend_from_slice(&val_words.to_le_bytes()); // wValueLength (WORDs for String)
+    buf.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
+    buf.extend_from_slice(&utf16le_z(key));
+    align4(&mut buf);
+    buf.extend_from_slice(&val_utf16);
+    let len = buf.len() as u16;
+    buf[0..2].copy_from_slice(&len.to_le_bytes());
+    buf
+}
+
+/// Builds a binary Windows `VS_VERSIONINFO` (`RT_VERSION` ID 1) resource locking author/publisher metadata into the PE.
+fn build_version_info_blob(ver: &str) -> Vec<u8> {
+    let (maj, min, pat, rev) = parse_ver_quad(ver);
+    let ver_str = format!("{}.{}.{}.{}", maj, min, pat, rev);
+    let author = "Nguyễn Trọng Việt Anh (Vanh)";
+
+    // 1. StringTable ("040904B0")
+    let mut st = Vec::new();
+    st.extend_from_slice(&0u16.to_le_bytes());
+    st.extend_from_slice(&0u16.to_le_bytes());
+    st.extend_from_slice(&1u16.to_le_bytes());
+    st.extend_from_slice(&utf16le_z("040904B0"));
+    align4(&mut st);
+    for (k, v) in [
+        ("Comments", "https://github.com/vietanh-1208/vn-launcher | https://discord.gg/gmRfdF342s"),
+        ("CompanyName", author),
+        ("FileDescription", "VN Launcher - Minecraft Launcher Việt Nam"),
+        ("FileVersion", ver_str.as_str()),
+        ("InternalName", "VN Launcher"),
+        ("LegalCopyright", "© 2026 Nguyễn Trọng Việt Anh (Vanh)"),
+        ("OriginalFilename", "VN Launcher.exe"),
+        ("ProductName", "VN Launcher"),
+        ("ProductVersion", ver),
+    ] {
+        align4(&mut st);
+        st.extend_from_slice(&build_version_string_entry(k, v));
+    }
+    let st_len = st.len() as u16;
+    st[0..2].copy_from_slice(&st_len.to_le_bytes());
+
+    // 2. StringFileInfo
+    let mut sfi = Vec::new();
+    sfi.extend_from_slice(&0u16.to_le_bytes());
+    sfi.extend_from_slice(&0u16.to_le_bytes());
+    sfi.extend_from_slice(&1u16.to_le_bytes());
+    sfi.extend_from_slice(&utf16le_z("StringFileInfo"));
+    align4(&mut sfi);
+    sfi.extend_from_slice(&st);
+    let sfi_len = sfi.len() as u16;
+    sfi[0..2].copy_from_slice(&sfi_len.to_le_bytes());
+
+    // 3. Var ("Translation") + VarFileInfo
+    let mut var_blk = Vec::new();
+    var_blk.extend_from_slice(&0u16.to_le_bytes());
+    var_blk.extend_from_slice(&4u16.to_le_bytes()); // wValueLength = 4 bytes
+    var_blk.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
+    var_blk.extend_from_slice(&utf16le_z("Translation"));
+    align4(&mut var_blk);
+    var_blk.extend_from_slice(&0x0409u16.to_le_bytes()); // US English
+    var_blk.extend_from_slice(&0x04B0u16.to_le_bytes()); // Unicode UTF-16
+    let var_len = var_blk.len() as u16;
+    var_blk[0..2].copy_from_slice(&var_len.to_le_bytes());
+
+    let mut vfi = Vec::new();
+    vfi.extend_from_slice(&0u16.to_le_bytes());
+    vfi.extend_from_slice(&0u16.to_le_bytes());
+    vfi.extend_from_slice(&1u16.to_le_bytes());
+    vfi.extend_from_slice(&utf16le_z("VarFileInfo"));
+    align4(&mut vfi);
+    vfi.extend_from_slice(&var_blk);
+    let vfi_len = vfi.len() as u16;
+    vfi[0..2].copy_from_slice(&vfi_len.to_le_bytes());
+
+    // 4. VS_VERSIONINFO root
+    let mut root = Vec::new();
+    root.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    root.extend_from_slice(&52u16.to_le_bytes()); // sizeof(VS_FIXEDFILEINFO)
+    root.extend_from_slice(&0u16.to_le_bytes()); // binary value
+    root.extend_from_slice(&utf16le_z("VS_VERSION_INFO"));
+    align4(&mut root);
+    // VS_FIXEDFILEINFO (13 * u32 = 52 bytes)
+    let ver_ms: u32 = ((maj as u32) << 16) | (min as u32);
+    let ver_ls: u32 = ((pat as u32) << 16) | (rev as u32);
+    for dword in [
+        0xFEEF_04Bdu32, // dwSignature
+        0x0001_0000,    // dwStrucVersion
+        ver_ms,         // dwFileVersionMS
+        ver_ls,         // dwFileVersionLS
+        ver_ms,         // dwProductVersionMS
+        ver_ls,         // dwProductVersionLS
+        0x0000_003Fu32, // dwFileFlagsMask
+        0x0000_0000,    // dwFileFlags
+        0x0004_0004,    // dwFileOS (VOS_NT_WINDOWS32)
+        0x0000_0001,    // dwFileType (VFT_APP)
+        0x0000_0000,    // dwFileSubtype
+        0x0000_0000,    // dwFileDateMS
+        0x0000_0000,    // dwFileDateLS
+    ] {
+        root.extend_from_slice(&dword.to_le_bytes());
+    }
+    align4(&mut root);
+    root.extend_from_slice(&sfi);
+    align4(&mut root);
+    root.extend_from_slice(&vfi);
+    let root_len = root.len() as u16;
+    root[0..2].copy_from_slice(&root_len.to_le_bytes());
+    root
+}
+
+/// Builds a minimal x86_64 COFF object file containing a `.rsrc` section with RT_ICON (3), RT_GROUP_ICON (14), and RT_VERSION (16).
+fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8], ver_blob: &[u8]) -> Vec<u8> {
     let n_icons = dibs.len();
-    let total_items = n_icons + 1; // n_icons under RT_ICON (3) + 1 under RT_GROUP_ICON (14)
+    let total_items = n_icons + 2; // n_icons under RT_ICON (3) + 1 under RT_GROUP_ICON (14) + 1 under RT_VERSION (16)
 
     let mut rsrc = Vec::new();
     let push_dir = |buf: &mut Vec<u8>, id_count: u16| {
@@ -229,21 +373,24 @@ fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8]) -> Vec<u8> {
     };
 
     // Layout offsets inside `.rsrc`:
-    // 0x00: Root Dir (16) + 2 entries (16) = 32 bytes (0..32)
-    // 32: Type 3 (RT_ICON) Dir (16) + n_icons * 8 bytes
-    let off_type3_dir = 32u32;
+    // 0x00: Root Dir (16) + 3 entries (24) = 40 bytes (0..40)
+    // 40: Type 3 (RT_ICON) Dir (16) + n_icons * 8 bytes
+    let off_type3_dir = 40u32;
     let off_type14_dir = off_type3_dir + 16 + (n_icons as u32) * 8;
     // Type 14 (RT_GROUP_ICON) Dir (16) + 1 * 8 = 24 bytes
-    let off_lang_dirs = off_type14_dir + 24;
+    let off_type16_dir = off_type14_dir + 24;
+    // Type 16 (RT_VERSION) Dir (16) + 1 * 8 = 24 bytes
+    let off_lang_dirs = off_type16_dir + 24;
     // Each item has a Lang Dir (16 + 8 = 24 bytes)
     let off_data_entries = off_lang_dirs + (total_items as u32) * 24;
     // Each item has an IMAGE_RESOURCE_DATA_ENTRY (16 bytes)
     let off_payloads = off_data_entries + (total_items as u32) * 16;
 
-    // 1. Root directory (Types: 3 = RT_ICON, 14 = RT_GROUP_ICON)
-    push_dir(&mut rsrc, 2);
+    // 1. Root directory (Types sorted ascending: 3 = RT_ICON, 14 = RT_GROUP_ICON, 16 = RT_VERSION)
+    push_dir(&mut rsrc, 3);
     push_entry(&mut rsrc, 3, off_type3_dir, true);
     push_entry(&mut rsrc, 14, off_type14_dir, true);
+    push_entry(&mut rsrc, 16, off_type16_dir, true);
 
     // 2. Type 3 (RT_ICON) directory: IDs 1..=n_icons
     push_dir(&mut rsrc, n_icons as u16);
@@ -257,21 +404,32 @@ fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8]) -> Vec<u8> {
     let grp_lang_dir_off = off_lang_dirs + (n_icons as u32) * 24;
     push_entry(&mut rsrc, 1, grp_lang_dir_off, true);
 
-    // 4. Language directories (Language 0x0409 = en-US)
+    // 4. Type 16 (RT_VERSION) directory: ID 1 (VS_VERSION_INFO)
+    push_dir(&mut rsrc, 1);
+    let ver_lang_dir_off = off_lang_dirs + ((n_icons + 1) as u32) * 24;
+    push_entry(&mut rsrc, 1, ver_lang_dir_off, true);
+
+    // 5. Language directories (Language 0x0409 = en-US)
     for i in 0..total_items {
         push_dir(&mut rsrc, 1);
         let data_entry_off = off_data_entries + (i as u32) * 16;
         push_entry(&mut rsrc, 0x0409, data_entry_off, false);
     }
 
-    // 5. Compute payload offsets (8-byte aligned) and write IMAGE_RESOURCE_DATA_ENTRY structs
+    // 6. Compute payload offsets (8-byte aligned) and write IMAGE_RESOURCE_DATA_ENTRY structs
     let mut payload_blob = Vec::new();
     let mut reloc_offsets = Vec::with_capacity(total_items);
     for i in 0..total_items {
         while (off_payloads as usize + payload_blob.len()) % 8 != 0 {
             payload_blob.push(0);
         }
-        let item_bytes: &[u8] = if i < n_icons { &dibs[i] } else { grp };
+        let item_bytes: &[u8] = if i < n_icons {
+            &dibs[i]
+        } else if i == n_icons {
+            grp
+        } else {
+            ver_blob
+        };
         let data_rva_in_rsrc = off_payloads + (payload_blob.len() as u32);
         let reloc_pos_in_rsrc = rsrc.len() as u32; // OffsetToData is the first field of IMAGE_RESOURCE_DATA_ENTRY
         reloc_offsets.push(reloc_pos_in_rsrc);
@@ -355,7 +513,9 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let _ = fs::write("vn-launcher.ico", &ico);
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.6.0".to_string());
+    let ver_blob = build_version_info_blob(&pkg_ver);
     let coff_path = out_dir.join("vn_icon_rsrc.o");
-    fs::write(&coff_path, build_coff_rsrc_object(&dibs, &grp)).expect("write vn_icon_rsrc.o");
+    fs::write(&coff_path, build_coff_rsrc_object(&dibs, &grp, &ver_blob)).expect("write vn_icon_rsrc.o");
     println!("cargo:rustc-link-arg-bins={}", coff_path.display());
 }

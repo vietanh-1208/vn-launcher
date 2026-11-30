@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const API: &str = "https://api.modrinth.com/v2";
-const UA: &str = "VN-Launcher/2.0 (open-source Minecraft launcher)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {
@@ -74,7 +73,6 @@ pub const FPS_PACK: &[(&str, &str)] = &[
     ("dynamic-fps", "Dynamic FPS – Tự giảm tải GPU/CPU khi thu nhỏ cửa sổ"),
     ("iris", "Iris Shaders – Hỗ trợ chạy Shader mượt kèm Sodium"),
     ("appleskin", "AppleSkin – Hiển thị độ no & hồi máu của thức ăn"),
-    ("inventoryhud", "Inventory HUD+ – Hiển thị giáp, túi đồ & độ bền trên màn hình"),
     ("simple-voice-chat", "Simple Voice Chat – Nói chuyện bằng Mic trực tiếp trong game (phím V)"),
     ("modmenu", "Mod Menu – Danh sách & chỉnh cài đặt mod trong game"),
 ];
@@ -182,10 +180,10 @@ pub fn default_famous_shaders() -> Vec<FamousMod> {
 
 /// Fetches the latest curated famous list (`famous_mods.json` / `famous_packs.json` / `famous_shaders.json`) from GitHub.
 pub fn fetch_remote_famous_list(client: &Client, file_name: &str) -> Option<Vec<FamousMod>> {
-    let url = format!("https://raw.githubusercontent.com/vietanh-1208/vn-launcher/main/{}", file_name);
+    let url = format!("{}{}", crate::branding::github_raw_base_url(), file_name);
     let resp = client
         .get(&url)
-        .header("User-Agent", UA)
+        .header("User-Agent", crate::updater::app_user_agent())
         .timeout(Duration::from_secs(10))
         .send()
         .ok()?;
@@ -209,10 +207,76 @@ pub struct SearchHit {
     pub description: String,
     pub author: String,
     pub downloads: u64,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+}
+
+impl SearchHit {
+    /// Checks strict instance compatibility against `(kind, mc_version, loader_slug)` without
+    /// falling back to "close-enough" versions.
+    pub fn supports_instance(&self, kind: ContentKind, mc_version: &str, loader_slug: &str) -> bool {
+        let mc_ok = self.versions.is_empty() || self.versions.iter().any(|v| v == mc_version);
+        if !mc_ok {
+            return false;
+        }
+        match kind {
+            ContentKind::Mod => {
+                if loader_slug.is_empty() || loader_slug == "vanilla" {
+                    return false;
+                }
+                let loader_tags: Vec<&str> = self
+                    .categories
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|c| matches!(c.to_lowercase().as_str(), "fabric" | "neoforge" | "forge" | "quilt"))
+                    .collect();
+                loader_tags.is_empty() || loader_tags.iter().any(|c| c.eq_ignore_ascii_case(loader_slug))
+            }
+            ContentKind::Modpack => {
+                if loader_slug.is_empty() || loader_slug == "vanilla" {
+                    return true;
+                }
+                let loader_tags: Vec<&str> = self
+                    .categories
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|c| matches!(c.to_lowercase().as_str(), "fabric" | "neoforge" | "forge" | "quilt"))
+                    .collect();
+                loader_tags.is_empty() || loader_tags.iter().any(|c| c.eq_ignore_ascii_case(loader_slug))
+            }
+            ContentKind::Shader | ContentKind::ResourcePack => true,
+        }
+    }
+
+    pub fn compatibility_label(&self, kind: ContentKind, mc_version: &str, loader_slug: &str) -> String {
+        if kind == ContentKind::Mod && (loader_slug.is_empty() || loader_slug == "vanilla") {
+            return format!("Instance đang là Vanilla (cần Fabric/NeoForge/Forge để cài Mod)");
+        }
+        if self.supports_instance(kind, mc_version, loader_slug) {
+            match kind {
+                ContentKind::Mod | ContentKind::Modpack => {
+                    format!("Hỗ trợ MC {} · {}", mc_version, loader_slug)
+                }
+                _ => format!("Hỗ trợ MC {}", mc_version),
+            }
+        } else {
+            format!("Không hỗ trợ instance hiện tại ({} · {})", mc_version, loader_slug)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ProjectVersion {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) project_id: String,
     #[serde(default)]
     pub(crate) version_number: Option<String>,
     #[serde(default)]
@@ -234,9 +298,12 @@ pub(crate) struct VersionFile {
     pub(crate) hashes: Option<Hashes>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Hashes {
+    #[serde(default)]
     pub(crate) sha1: Option<String>,
+    #[serde(default)]
+    pub(crate) sha512: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -356,24 +423,36 @@ pub fn content_dir_fingerprint(kind: ContentKind, game_dir: &Path) -> u64 {
 }
 
 pub fn search(client: &Client, kind: ContentKind, query: &str, mc_version: &str, loader_slug: &str) -> Result<Vec<SearchHit>, String> {
-    let loader = if loader_slug.is_empty() || loader_slug == "vanilla" { "fabric" } else { loader_slug };
     let facets = match kind {
-        ContentKind::Mod | ContentKind::Modpack => format!(
-            "[[\"project_type:{}\"],[\"versions:{}\"],[\"categories:{}\"]]",
-            kind.project_type(),
-            mc_version,
-            loader
+        ContentKind::Mod | ContentKind::Modpack => {
+            if loader_slug.is_empty() || loader_slug == "vanilla" {
+                format!(
+                    "[[\"project_type:{}\"],[\"versions:{}\"]]",
+                    kind.project_type(),
+                    mc_version
+                )
+            } else {
+                format!(
+                    "[[\"project_type:{}\"],[\"versions:{}\"],[\"categories:{}\"]]",
+                    kind.project_type(),
+                    mc_version,
+                    loader_slug
+                )
+            }
+        }
+        ContentKind::Shader => format!(
+            "[[\"project_type:shader\"],[\"versions:{}\"]]",
+            mc_version
         ),
-        _ => format!(
-            "[[\"project_type:{}\"],[\"versions:{}\"]]",
-            kind.project_type(),
+        ContentKind::ResourcePack => format!(
+            "[[\"project_type:resourcepack\"],[\"versions:{}\"]]",
             mc_version
         ),
     };
     let index = if query.trim().is_empty() { "downloads" } else { "relevance" };
     let resp = client
         .get(format!("{}/search", API))
-        .header("User-Agent", UA)
+        .header("User-Agent", crate::updater::app_user_agent())
         .query(&[("query", query), ("facets", facets.as_str()), ("index", index), ("limit", "30")])
         .timeout(Duration::from_secs(20))
         .send()
@@ -384,6 +463,27 @@ pub fn search(client: &Client, kind: ContentKind, query: &str, mc_version: &str,
     resp.json::<SearchResponse>()
         .map(|r| r.hits)
         .map_err(|e| format!("Lỗi đọc kết quả Modrinth: {}", e))
+}
+
+pub fn fetch_icon_bytes(client: &Client, icon_url: &str) -> Option<Vec<u8>> {
+    let url = icon_url.trim();
+    if url.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let resp = client
+        .get(url)
+        .header("User-Agent", crate::updater::app_user_agent())
+        .timeout(Duration::from_secs(8))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().ok()?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    Some(bytes.to_vec())
 }
 
 pub(crate) fn fetch_versions(
@@ -401,7 +501,7 @@ pub(crate) fn fetch_versions(
     }
     let resp = client
         .get(format!("{}/project/{}/version", API, project))
-        .header("User-Agent", UA)
+        .header("User-Agent", crate::updater::app_user_agent())
         .query(&query)
         .timeout(Duration::from_secs(20))
         .send()
@@ -412,8 +512,9 @@ pub(crate) fn fetch_versions(
     resp.json().map_err(|e| format!("Lỗi đọc phiên bản '{}': {}", project, e))
 }
 
-/// Installs a mod / resource pack / shader for the given Minecraft version.
-/// Mods also pull their required dependencies automatically.
+/// Installs a mod / resource pack / shader for the given Minecraft version (test helper).
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn install_project(
     client: &Client,
     kind: ContentKind,
@@ -425,6 +526,8 @@ pub fn install_project(
     install_project_for_loader(client, kind, project, mc_version, "fabric", game_dir, status)
 }
 
+/// Installs a mod / resource pack / shader strictly for the exact `(mc_version, loader_slug)`
+/// using staging + dependency resolution + internal JAR metadata & conflict verification before modifying `mods/`.
 pub fn install_project_for_loader(
     client: &Client,
     kind: ContentKind,
@@ -436,32 +539,234 @@ pub fn install_project_for_loader(
 ) -> Result<String, String> {
     let target = game_dir.join(kind.folder());
     fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    let mut visited = HashSet::new();
-    let l = if loader_slug.is_empty() || loader_slug == "vanilla" { "fabric" } else { loader_slug };
-    let res = install_recursive(client, kind, project, mc_version, l, &target, status, &mut visited)?;
-    if kind == ContentKind::Mod && l == "fabric" && project != "sodium" {
-        reconcile_sodium_version(client, mc_version, l, &target, status);
+    let l = loader_slug.trim().to_lowercase();
+    if kind == ContentKind::Mod && (l.is_empty() || l == "vanilla") {
+        return Err(
+            "Instance đang ở chế độ Vanilla — không thể cài mod. Hãy chọn Fabric, NeoForge hoặc Forge."
+                .to_string(),
+        );
     }
-    Ok(res)
+
+    if kind != ContentKind::Mod {
+        let mut visited = HashSet::new();
+        let eff_l = if l.is_empty() { "minecraft".to_string() } else { l };
+        return install_recursive_strict(
+            client,
+            kind,
+            project,
+            mc_version,
+            &eff_l,
+            &target,
+            &target,
+            status,
+            &mut visited,
+        );
+    }
+
+    let stage_dir = game_dir.join(format!(
+        ".vn_stage_mod_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+    let outcome = (|| -> Result<String, String> {
+        let mut visited = HashSet::new();
+        let primary_name = install_recursive_strict(
+            client,
+            ContentKind::Mod,
+            project,
+            mc_version,
+            &l,
+            &stage_dir,
+            &target,
+            status,
+            &mut visited,
+        )?;
+        verify_staged_mods_before_commit(&stage_dir, &target, &l, mc_version)?;
+
+        let entries: Vec<PathBuf> = fs::read_dir(&stage_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("jar")).unwrap_or(false))
+            .collect();
+
+        for staged_jar in &entries {
+            if let Some(fname) = staged_jar.file_name() {
+                let dest = target.join(fname);
+                fs::copy(staged_jar, &dest).map_err(|e| format!("Không chép được {:?}: {}", fname, e))?;
+                if let Some(meta) = crate::optimize_pack::parse_jar_metadata_for_loader(&dest, Some(&l)) {
+                    remove_other_jars_with_mod_id(&target, &dest, &meta.mod_id);
+                }
+            }
+        }
+        if l == "fabric" && project != "sodium" {
+            reconcile_sodium_version(client, mc_version, &l, &target, status);
+        }
+        Ok(primary_name)
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    outcome
 }
 
-fn compatible_mc_fallbacks(mc_version: &str) -> Vec<&'static str> {
-    match mc_version {
-        "1.21.1" => vec!["1.21"],
-        "1.21.3" => vec!["1.21.2"],
-        "1.20.6" => vec!["1.20.5"],
-        "1.20.4" => vec!["1.20.3", "1.20.2"],
-        "1.20.1" => vec!["1.20"],
-        "1.19.4" => vec!["1.19.3"],
-        "1.19.2" => vec!["1.19.1", "1.19"],
-        "1.18.2" => vec!["1.18.1"],
-        "1.16.5" => vec!["1.16.4"],
-        _ => Vec::new(),
+fn verify_staged_mods_before_commit(
+    stage_dir: &Path,
+    target_mods_dir: &Path,
+    loader_slug: &str,
+    mc_version: &str,
+) -> Result<(), String> {
+    let mut staged_metas: Vec<(String, crate::optimize_pack::JarMetadata)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(stage_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("jar")).unwrap_or(false) {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                let meta = crate::optimize_pack::parse_jar_metadata_for_loader(&p, Some(loader_slug))
+                    .ok_or_else(|| format!("Tệp '{}' không đọc được metadata JAR hợp lệ.", fname))?;
+                if let Some(ref lk) = meta.loader_kind {
+                    let loader_ok = match loader_slug {
+                        "fabric" => lk == "fabric",
+                        "neoforge" => lk == "neoforge" || lk == "forge",
+                        "forge" => lk == "forge",
+                        _ => false,
+                    };
+                    if !loader_ok {
+                        return Err(format!(
+                            "Mod '{}' ({}) dành cho {} — không tương thích instance {}.",
+                            fname, meta.mod_id, lk, loader_slug
+                        ));
+                    }
+                }
+                if let Some(mc_req) = meta.depends.get("minecraft") {
+                    if !satisfies_all_constraints(mc_version, mc_req, &[]) {
+                        return Err(format!(
+                            "Mod '{}' ({}) yêu cầu Minecraft {:?}, không khớp {}.",
+                            fname, meta.mod_id, mc_req, mc_version
+                        ));
+                    }
+                }
+                let rec_j = crate::java::recommended_java_major(mc_version, None);
+                let bc_rep = crate::diagnostics::inspect_jar_bytecode(&p, Some(rec_j));
+                if bc_rep.corrupted {
+                    return Err(format!("Mod '{}' bị hỏng cấu trúc JAR/bytecode.", fname));
+                }
+                let bc_j = bc_rep.required_java;
+                let req_j = match (meta.req_java, bc_j) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(rj) = req_j {
+                    if rj > rec_j {
+                        return Err(format!(
+                            "Mod '{}' yêu cầu Java {}+, vượt quá Java {} của {}.",
+                            fname, rj, rec_j, mc_version
+                        ));
+                    }
+                }
+                staged_metas.push((fname, meta));
+            }
+        }
     }
+
+    let mut existing_metas: Vec<(String, crate::optimize_pack::JarMetadata)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(target_mods_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("jar")).unwrap_or(false) {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                if let Some(meta) = crate::optimize_pack::parse_jar_metadata_for_loader(&p, Some(loader_slug)) {
+                    existing_metas.push((fname, meta));
+                }
+            }
+        }
+    }
+
+    // Build combined view (staged overrides matching existing mod_id)
+    let mut by_id: HashMap<String, (String, crate::optimize_pack::JarMetadata)> = HashMap::new();
+    for (fname, m) in existing_metas {
+        by_id.insert(m.mod_id.to_lowercase(), (fname, m));
+    }
+    for (fname, m) in &staged_metas {
+        if let Some((old_fname, _)) = by_id.insert(m.mod_id.to_lowercase(), (fname.clone(), m.clone())) {
+            let _ = old_fname;
+        }
+    }
+
+    let mut available: HashMap<String, Vec<String>> = HashMap::new();
+    let has_fabric_api = by_id.contains_key("fabric-api");
+    for (_, m) in by_id.values() {
+        available.entry(m.mod_id.to_lowercase()).or_default().push(m.version.clone());
+        for p in &m.provides {
+            available.entry(p.clone()).or_default().push(m.version.clone());
+        }
+        for (nid, nver) in &m.nested_jars {
+            available.entry(nid.clone()).or_default().push(nver.clone());
+        }
+    }
+
+    for (fname, m) in &staged_metas {
+        for (dep_id, constraints) in &m.depends {
+            if matches!(dep_id.as_str(), "java" | "minecraft" | "fabricloader" | "neoforge" | "forge")
+                || (loader_slug == "fabric" && dep_id == "mixinextras")
+            {
+                continue;
+            }
+            if loader_slug == "fabric" && (dep_id == "fabric" || dep_id == "fabric-api" || dep_id.starts_with("fabric-")) {
+                if !has_fabric_api && !available.contains_key(dep_id) {
+                    return Err(format!("Mod '{}' thiếu dependency bắt buộc '{}'.", fname, dep_id));
+                }
+                continue;
+            }
+            match available.get(dep_id) {
+                None => return Err(format!("Mod '{}' thiếu dependency bắt buộc '{}'.", fname, dep_id)),
+                Some(vers) if !vers.iter().any(|v| satisfies_all_constraints(v, constraints, &[])) => {
+                    return Err(format!(
+                        "Mod '{}' yêu cầu '{}' {:?} nhưng phiên bản hiện có không khớp ({:?}).",
+                        fname, dep_id, constraints, vers
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // Check conflicts/breaks against existing mods
+        for (other_fname, other) in by_id.values() {
+            if other.mod_id.eq_ignore_ascii_case(&m.mod_id) {
+                continue;
+            }
+            let check_pair = |a: &crate::optimize_pack::JarMetadata, b: &crate::optimize_pack::JarMetadata| -> bool {
+                let mut ids = vec![b.mod_id.to_lowercase()];
+                ids.extend(b.provides.iter().cloned());
+                for id in ids {
+                    if let Some(br) = a.breaks.get(&id) {
+                        if !satisfies_all_constraints(&b.version, &[], br) {
+                            return false;
+                        }
+                    }
+                    if let Some(cf) = a.conflicts.get(&id) {
+                        if !satisfies_all_constraints(&b.version, &[], cf) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            if !check_pair(m, other) || !check_pair(other, m) {
+                return Err(format!(
+                    "Xung đột mod: '{}' ({}) không tương thích với '{}' ({}) đang cài.",
+                    fname, m.mod_id, other_fname, other.mod_id
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn shared_mod_cache_dir(target_mods_dir: &Path, loader_slug: &str, mc_version: &str) -> Option<PathBuf> {
-    // target_mods_dir is `<data_dir>/instances/<id>/.minecraft/mods`
     let data_dir = target_mods_dir.parent()?.parent()?.parent()?.parent()?;
     Some(data_dir.join("shared").join("mod_cache").join(loader_slug).join(mc_version))
 }
@@ -469,7 +774,7 @@ fn shared_mod_cache_dir(target_mods_dir: &Path, loader_slug: &str, mc_version: &
 pub(crate) fn fetch_version_by_id(client: &Client, version_id: &str) -> Result<ProjectVersion, String> {
     let resp = client
         .get(format!("{}/version/{}", API, version_id))
-        .header("User-Agent", UA)
+        .header("User-Agent", crate::updater::app_user_agent())
         .timeout(Duration::from_secs(20))
         .send()
         .map_err(|e| format!("Không kết nối được Modrinth: {}", e))?;
@@ -573,7 +878,8 @@ fn download_version_file(
     ver: &ProjectVersion,
     loader_slug: &str,
     mc_version: &str,
-    target: &Path,
+    dest_dir: &Path,
+    cache_anchor_dir: &Path,
     status: &Arc<Mutex<String>>,
 ) -> Result<PathBuf, String> {
     let file = ver
@@ -583,22 +889,23 @@ fn download_version_file(
         .or_else(|| ver.files.first())
         .ok_or_else(|| format!("'{}' không có file tải về", project))?;
 
-    let dest = target.join(&file.filename);
-    if !dest.exists() {
+    let expected_sha1 = file.hashes.as_ref().and_then(|h| h.sha1.as_deref());
+    let dest = dest_dir.join(&file.filename);
+    if !dest.exists() || !crate::mojang::verify_file_sha1(&dest, expected_sha1) {
+        let _ = fs::remove_file(&dest);
         let cache_file = if kind == ContentKind::Mod {
-            shared_mod_cache_dir(target, loader_slug, mc_version).map(|d| d.join(&file.filename))
+            shared_mod_cache_dir(cache_anchor_dir, loader_slug, mc_version).map(|d| d.join(&file.filename))
         } else {
             None
         };
         if let Some(ref cf) = cache_file {
-            if cf.exists() {
+            if cf.exists() && crate::mojang::verify_file_sha1(cf, expected_sha1) {
                 let _ = fs::copy(cf, &dest);
             }
         }
         if !dest.exists() {
             set_status(status, &format!("Đang tải {}...", file.filename));
-            let sha1 = file.hashes.as_ref().and_then(|h| h.sha1.as_deref());
-            download_file_verified(client, &file.url, &dest, sha1)?;
+            download_file_verified(client, &file.url, &dest, expected_sha1)?;
             if let Some(ref cf) = cache_file {
                 if let Some(parent) = cf.parent() {
                     let _ = fs::create_dir_all(parent);
@@ -610,98 +917,91 @@ fn download_version_file(
     Ok(dest)
 }
 
-fn install_exact_version(
+fn install_exact_version_strict(
     client: &Client,
     kind: ContentKind,
     project: &str,
     version_id: &str,
     mc_version: &str,
     loader_slug: &str,
-    target: &Path,
+    dest_dir: &Path,
+    cache_anchor_dir: &Path,
     status: &Arc<Mutex<String>>,
     visited: &mut HashSet<String>,
 ) -> Result<String, String> {
     let ver = fetch_version_by_id(client, version_id)?;
     if kind == ContentKind::Mod {
+        if !ver.game_versions.is_empty() && !ver.game_versions.iter().any(|g| g == mc_version) {
+            return Err(format!(
+                "Dependency '{}' ({}) không hỗ trợ Minecraft {} — dừng cài để tránh lỗi.",
+                project, version_id, mc_version
+            ));
+        }
+        if !ver.loaders.is_empty() && !ver.loaders.iter().any(|l| l.eq_ignore_ascii_case(loader_slug)) {
+            return Err(format!(
+                "Dependency '{}' ({}) không hỗ trợ loader {} — dừng cài để tránh lỗi.",
+                project, version_id, loader_slug
+            ));
+        }
         for dep in &ver.dependencies {
             if dep.dependency_type == "required" {
                 if let Some(id) = &dep.project_id {
                     if let Some(vid) = &dep.version_id {
                         if visited.insert(format!("{}:{}", id, vid)) {
-                            let _ = install_exact_version(client, kind, id, vid, mc_version, loader_slug, target, status, visited);
+                            install_exact_version_strict(
+                                client, kind, id, vid, mc_version, loader_slug, dest_dir, cache_anchor_dir, status, visited,
+                            )?;
                         }
                     } else {
-                        let _ = install_recursive(client, kind, id, mc_version, loader_slug, target, status, visited);
+                        install_recursive_strict(
+                            client, kind, id, mc_version, loader_slug, dest_dir, cache_anchor_dir, status, visited,
+                        )?;
                     }
                 }
             }
         }
     }
-    let dest = download_version_file(client, kind, project, &ver, loader_slug, mc_version, target, status)?;
+    let dest = download_version_file(
+        client, kind, project, &ver, loader_slug, mc_version, dest_dir, cache_anchor_dir, status,
+    )?;
     if kind == ContentKind::Mod {
         if let (Some(mod_id), _) = jar_fabric_id_and_java(&dest) {
-            remove_other_jars_with_mod_id(target, &dest, &mod_id);
+            remove_other_jars_with_mod_id(dest_dir, &dest, &mod_id);
         }
     }
     Ok(dest.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
 }
 
-fn install_recursive(
+fn install_recursive_strict(
     client: &Client,
     kind: ContentKind,
     project: &str,
     mc_version: &str,
     loader_slug: &str,
-    target: &Path,
+    dest_dir: &Path,
+    cache_anchor_dir: &Path,
     status: &Arc<Mutex<String>>,
     visited: &mut HashSet<String>,
 ) -> Result<String, String> {
     if !visited.insert(project.to_string()) {
         return Ok(String::new());
     }
-    if kind == ContentKind::Mod && project == "inventoryhud" {
-        return install_inventory_hud(client, mc_version, target, status);
-    }
     let loaders = match kind {
         ContentKind::Mod | ContentKind::Modpack => format!("[\"{}\"]", loader_slug),
         ContentKind::ResourcePack => "[\"minecraft\"]".to_string(),
-        ContentKind::Shader => "[\"iris\"]".to_string(),
+        ContentKind::Shader => "[\"iris\",\"optifine\",\"vanilla\"]".to_string(),
     };
     let mut versions = fetch_versions(client, project, Some(&loaders), Some(mc_version)).unwrap_or_default();
-    if versions.is_empty() && kind != ContentKind::Mod {
-        versions = fetch_versions(client, project, Some(&loaders), None).unwrap_or_default();
-        if versions.is_empty() {
-            versions = fetch_versions(client, project, None, None).unwrap_or_default();
-        }
-    }
-    if versions.is_empty() && kind == ContentKind::Mod {
-        for fb in compatible_mc_fallbacks(mc_version) {
-            versions = fetch_versions(client, project, Some(&loaders), Some(fb)).unwrap_or_default();
-            if !versions.is_empty() {
-                break;
-            }
-        }
-    }
     if versions.is_empty() && kind == ContentKind::Mod && project == "modernfix" {
-        // ModernFix-mVUS provides officially maintained builds for 1.21.4..1.21.11 & 26.x
         versions = fetch_versions(client, "modernfix-mvus", Some(&loaders), Some(mc_version)).unwrap_or_default();
-        if versions.is_empty() {
-            for fb in compatible_mc_fallbacks(mc_version) {
-                versions = fetch_versions(client, "modernfix-mvus", Some(&loaders), Some(fb)).unwrap_or_default();
-                if !versions.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    if versions.is_empty() && kind == ContentKind::Shader {
-        // Many shader packs work on every version even if not tagged
-        versions = fetch_versions(client, project, Some(&loaders), None)?;
     }
 
     let ordered = order_versions_by_stability(&versions);
     if ordered.is_empty() {
-        return Err(format!("'{}' chưa có bản cho Minecraft {}", project, mc_version));
+        return Err(format!(
+            "'{}' chưa có bản tương thích chính xác cho Minecraft {} ({}) — không dùng bản gần giống.",
+            project, mc_version, loader_slug
+        ));
     }
 
     let rec_java = crate::java::recommended_java_major(mc_version, None);
@@ -710,11 +1010,18 @@ fn install_recursive(
     let mut chosen_ver: Option<&ProjectVersion> = None;
 
     for ver in ordered.into_iter().take(max_tries) {
-        let dest = download_version_file(client, kind, project, ver, loader_slug, mc_version, target, status)?;
+        let dest = download_version_file(
+            client, kind, project, ver, loader_slug, mc_version, dest_dir, cache_anchor_dir, status,
+        )?;
         if kind == ContentKind::Mod {
-            if let Some(req_java) = jar_required_java_major(&dest) {
+            let meta_j = jar_required_java_major(&dest);
+            let bc_j = crate::diagnostics::jar_bytecode_java_major(&dest);
+            let eff_j = match (meta_j, bc_j) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(req_java) = eff_j {
                 if req_java > rec_java {
-                    // Skip builds requiring a newer Java (e.g. c2me 0.4.0-alpha requiring Java 25 on MC 1.21.1)
                     let _ = fs::remove_file(&dest);
                     continue;
                 }
@@ -734,17 +1041,21 @@ fn install_recursive(
 
     if kind == ContentKind::Mod {
         if let (Some(mod_id), _) = jar_fabric_id_and_java(&dest) {
-            remove_other_jars_with_mod_id(target, &dest, &mod_id);
+            remove_other_jars_with_mod_id(dest_dir, &dest, &mod_id);
         }
         for dep in &ver.dependencies {
             if dep.dependency_type == "required" {
                 if let Some(id) = &dep.project_id {
                     if let Some(vid) = &dep.version_id {
                         if visited.insert(format!("{}:{}", id, vid)) {
-                            let _ = install_exact_version(client, kind, id, vid, mc_version, loader_slug, target, status, visited);
+                            install_exact_version_strict(
+                                client, kind, id, vid, mc_version, loader_slug, dest_dir, cache_anchor_dir, status, visited,
+                            )?;
                         }
                     } else {
-                        let _ = install_recursive(client, kind, id, mc_version, loader_slug, target, status, visited);
+                        install_recursive_strict(
+                            client, kind, id, mc_version, loader_slug, dest_dir, cache_anchor_dir, status, visited,
+                        )?;
                     }
                 }
             }
@@ -887,7 +1198,18 @@ fn extract_sodium_constraints(val: &serde_json::Value, section: &str, out: &mut 
     }
 }
 
-/// Ensures the installed `sodium` jar satisfies `depends.sodium` and `breaks.sodium` of all other mods in `mods_dir`.
+fn normalize_modrinth_sodium_ver(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("mc") {
+        if let Some((_mc, after)) = rest.split_once('-') {
+            return after.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Ensures the installed `sodium` jar satisfies bidirectional `depends`/`breaks`/`conflicts`
+/// with all other mods in `mods_dir` (`other -> sodium` AND `sodium -> other`).
 fn reconcile_sodium_version(
     client: &Client,
     mc_version: &str,
@@ -899,8 +1221,10 @@ fn reconcile_sodium_version(
         return;
     };
     let mut current_sodium_ver: Option<String> = None;
+    let mut current_sodium_breaks: HashMap<String, Vec<String>> = HashMap::new();
     let mut depends: Vec<String> = Vec::new();
     let mut breaks: Vec<String> = Vec::new();
+    let mut other_mods: Vec<(String, String)> = Vec::new();
 
     for entry in entries.flatten() {
         let p = entry.path();
@@ -915,19 +1239,47 @@ fn reconcile_sodium_version(
             continue;
         }
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&buf) else { continue };
-        if val.get("id").and_then(|v| v.as_str()) == Some("sodium") {
-            current_sodium_ver = val.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
-        } else {
-            extract_sodium_constraints(&val, "depends", &mut depends);
-            extract_sodium_constraints(&val, "breaks", &mut breaks);
+        if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+            let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+            if id == "sodium" {
+                current_sodium_ver = Some(ver);
+                for sec in ["breaks", "conflicts"] {
+                    if let Some(obj) = val.get(sec).and_then(|s| s.as_object()) {
+                        for (k, v) in obj {
+                            let entry_list = current_sodium_breaks.entry(k.to_lowercase()).or_default();
+                            if let Some(s) = v.as_str() {
+                                entry_list.push(s.to_string());
+                            } else if let Some(arr) = v.as_array() {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        entry_list.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                other_mods.push((id.to_lowercase(), ver));
+                extract_sodium_constraints(&val, "depends", &mut depends);
+                extract_sodium_constraints(&val, "breaks", &mut breaks);
+            }
         }
     }
 
-    if depends.is_empty() && breaks.is_empty() {
+    if depends.is_empty() && breaks.is_empty() && current_sodium_breaks.is_empty() {
         return;
     }
+    let sodium_breaks_other = |breaks_map: &HashMap<String, Vec<String>>| -> bool {
+        other_mods.iter().any(|(oid, over)| {
+            breaks_map
+                .get(oid)
+                .map(|bcons| !satisfies_all_constraints(over, &[], bcons))
+                .unwrap_or(false)
+        })
+    };
     if let Some(ref cur) = current_sodium_ver {
-        if satisfies_all_constraints(cur, &depends, &breaks) {
+        if satisfies_all_constraints(cur, &depends, &breaks) && !sodium_breaks_other(&current_sodium_breaks) {
             return;
         }
     }
@@ -937,16 +1289,36 @@ fn reconcile_sodium_version(
         return;
     };
     let ordered = order_versions_by_stability(&versions);
-    let matching = ordered.into_iter().find(|v| {
-        v.version_number
+    for ver in ordered {
+        let matches_incoming = ver
+            .version_number
             .as_deref()
-            .map(|vn| satisfies_all_constraints(vn, &depends, &breaks))
-            .unwrap_or(false)
-    });
-    if let Some(ver) = matching {
+            .map(|vn| {
+                let norm = normalize_modrinth_sodium_ver(vn);
+                satisfies_all_constraints(&norm, &depends, &breaks)
+                    || satisfies_all_constraints(vn, &depends, &breaks)
+            })
+            .unwrap_or(false);
+        if !matches_incoming {
+            continue;
+        }
         set_status(status, "🔄 Đang đồng bộ phiên bản Sodium tương thích...");
-        if let Ok(dest) = download_version_file(client, ContentKind::Mod, "sodium", ver, loader_slug, mc_version, mods_dir, status) {
+        if let Ok(dest) = download_version_file(client, ContentKind::Mod, "sodium", ver, loader_slug, mc_version, mods_dir, mods_dir, status) {
+            if let Some(meta) = crate::optimize_pack::parse_jar_metadata_for_loader(&dest, Some(loader_slug)) {
+                let hits_other = other_mods.iter().any(|(oid, over)| {
+                    meta.breaks
+                        .get(oid)
+                        .or_else(|| meta.conflicts.get(oid))
+                        .map(|bcons| !satisfies_all_constraints(over, &[], bcons))
+                        .unwrap_or(false)
+                });
+                if hits_other {
+                    let _ = fs::remove_file(&dest);
+                    continue;
+                }
+            }
             remove_other_jars_with_mod_id(mods_dir, &dest, "sodium");
+            break;
         }
     }
 }
@@ -1038,56 +1410,6 @@ pub fn describe_mod_file(filename: &str) -> Option<&'static str> {
     None
 }
 
-fn install_inventory_hud(
-    client: &Client,
-    mc_version: &str,
-    target: &Path,
-    status: &Arc<Mutex<String>>,
-) -> Result<String, String> {
-    #[derive(Deserialize)]
-    struct CfWidget {
-        files: Vec<CfFile>,
-    }
-    #[derive(Deserialize)]
-    struct CfFile {
-        id: u64,
-        name: String,
-        #[serde(default)]
-        versions: Vec<String>,
-    }
-    let resp = client
-        .get("https://api.cfwidget.com/357540")
-        .header("User-Agent", UA)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .map_err(|e| format!("Không kết nối được kho Inventory HUD+: {}", e))?;
-    let mut files = resp
-        .json::<CfWidget>()
-        .map_err(|e| format!("Lỗi đọc phiên bản Inventory HUD+: {}", e))?
-        .files;
-    files.sort_by(|a, b| b.id.cmp(&a.id));
-    let needle = format!(".{}-", mc_version);
-    let file = files
-        .into_iter()
-        .find(|f| {
-            let n = f.name.to_lowercase();
-            n.contains("fabric") && (n.contains(&needle) || f.versions.iter().any(|v| v == mc_version))
-        })
-        .ok_or_else(|| format!("Inventory HUD+ chưa có bản cho Minecraft {}", mc_version))?;
-    let dest = target.join(&file.name);
-    if !dest.exists() {
-        set_status(status, &format!("Đang tải {}...", file.name));
-        let url = format!(
-            "https://edge.forgecdn.net/files/{}/{}/{}",
-            file.id / 1000,
-            file.id % 1000,
-            file.name
-        );
-        download_file_verified(client, &url, &dest, None)?;
-    }
-    Ok(file.name)
-}
-
 pub fn toggle_mod(item: &InstalledItem) -> Result<(), String> {
     let new_name = if item.enabled {
         format!("{}.disabled", item.name)
@@ -1114,6 +1436,12 @@ fn set_status(status: &Arc<Mutex<String>>, msg: &str) {
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrpackIndex {
+    #[serde(default, rename = "formatVersion")]
+    format_version: Option<u32>,
+    #[serde(default)]
+    game: Option<String>,
+    #[serde(default, rename = "versionId")]
+    version_id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -1129,6 +1457,8 @@ struct MrpackFile {
     downloads: Vec<String>,
     hashes: Option<Hashes>,
     env: Option<MrpackEnv>,
+    #[serde(default, rename = "fileSize")]
+    file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1136,39 +1466,165 @@ struct MrpackEnv {
     client: Option<String>,
 }
 
-/// Installs a `.mrpack` Modrinth modpack file into `game_dir`.
-/// Returns `(pack_name, mc_version, fabric_loader_version, installed_file_count)`.
-pub fn install_mrpack_file(
+#[derive(Debug, Clone)]
+pub struct MrpackInstallResult {
+    pub pack_name: String,
+    pub version_id: String,
+    pub mc_version: String,
+    pub loader: crate::config::ModLoader,
+    pub loader_version: Option<String>,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModpackLockInfo {
+    pub pack_name: String,
+    pub version_id: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: Option<String>,
+    pub source: String,
+    pub file_count: usize,
+    pub installed_at_epoch: u64,
+}
+
+/// Sanitizes an archive relative path inside a `.mrpack` (blocks absolute paths, drive prefixes,
+/// NUL bytes, backslash escapes, and `..` traversal).
+pub fn sanitize_mrpack_rel_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("Đường dẫn chứa ký tự null không an toàn".to_string());
+    }
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return Err(format!("Đường dẫn không hợp lệ trong modpack: '{}'", raw));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Err(format!("Đường dẫn chứa ổ đĩa không an toàn: '{}'", raw));
+    }
+    let mut out = PathBuf::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("Phát hiện đường dẫn thoát thư mục ('..'): '{}'", raw));
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("Đường dẫn rỗng trong modpack: '{}'", raw));
+    }
+    Ok(out)
+}
+
+fn resolve_mrpack_loader(deps: &HashMap<String, String>) -> Result<(crate::config::ModLoader, Option<String>), String> {
+    if let Some(v) = deps.get("fabric-loader") {
+        return Ok((crate::config::ModLoader::Fabric, Some(v.clone())));
+    }
+    if let Some(v) = deps.get("neoforge") {
+        return Ok((crate::config::ModLoader::NeoForge, Some(v.clone())));
+    }
+    if let Some(v) = deps.get("forge") {
+        return Ok((crate::config::ModLoader::Forge, Some(v.clone())));
+    }
+    if deps.contains_key("quilt-loader") {
+        return Err("Modpack này dùng Quilt Loader — chưa được VN Launcher v2.6.0 hỗ trợ.".to_string());
+    }
+    Ok((crate::config::ModLoader::Vanilla, None))
+}
+
+fn verify_mrpack_hashes(path: &Path, hashes: Option<&Hashes>) -> Result<(), String> {
+    let Some(h) = hashes else {
+        return Ok(());
+    };
+    if let Some(ref s1) = h.sha1 {
+        if !crate::mojang::verify_file_sha1(path, Some(s1)) {
+            return Err("Sai mã kiểm tra SHA-1".to_string());
+        }
+    }
+    if let Some(ref s512) = h.sha512 {
+        let actual = crate::mojang::sha512_file_hex(path)
+            .ok_or_else(|| "Không đọc được file để kiểm tra SHA-512".to_string())?;
+        if !actual.eq_ignore_ascii_case(s512) {
+            return Err("Sai mã kiểm tra SHA-512".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Installs a standard `.mrpack` Modrinth modpack into `game_dir` transactionally via staging.
+/// Rejects unsupported formats (manual folders, CurseForge zips), verifies SHA-1 & SHA-512 + safe paths,
+/// rolls back completely on any failed file, and writes `.vn_modpack_lock.json`.
+pub fn install_mrpack_file_v2(
     client: &Client,
     mrpack_path: &Path,
     game_dir: &Path,
     status: &Arc<Mutex<String>>,
-) -> Result<(String, String, Option<String>, usize), String> {
-    let f = fs::File::open(mrpack_path).map_err(|e| format!("Không mở được file .mrpack: {}", e))?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("File .mrpack không hợp lệ: {}", e))?;
+) -> Result<MrpackInstallResult, String> {
+    if mrpack_path.is_dir() {
+        return Err("Đây là thư mục thường (copy thủ công), không phải tệp modpack chuẩn .mrpack.".to_string());
+    }
+    let ext = mrpack_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let f = fs::File::open(mrpack_path).map_err(|e| format!("Không mở được tệp modpack: {}", e))?;
+    let mut archive = zip::ZipArchive::new(f)
+        .map_err(|_| format!("Tệp '{}' không phải định dạng .mrpack / ZIP hợp lệ.", mrpack_path.display()))?;
 
     let index: MrpackIndex = {
-        let mut entry = archive
-            .by_name("modrinth.index.json")
-            .map_err(|_| "File .mrpack thiếu modrinth.index.json.".to_string())?;
-        let mut raw = String::new();
-        entry.read_to_string(&mut raw).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| format!("Lỗi đọc modrinth.index.json: {}", e))?
+        let raw_opt = match archive.by_name("modrinth.index.json") {
+            Ok(mut entry) => {
+                let mut raw = String::new();
+                entry.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+                Some(raw)
+            }
+            Err(_) => None,
+        };
+        if let Some(raw) = raw_opt {
+            serde_json::from_str(&raw).map_err(|e| format!("Lỗi đọc modrinth.index.json: {}", e))?
+        } else {
+            let is_cf = archive.by_name("manifest.json").is_ok();
+            if is_cf {
+                return Err("Tệp này là modpack định dạng CurseForge (manifest.json), chưa được hỗ trợ trong v2.6.0. Chỉ hỗ trợ chuẩn Modrinth (.mrpack).".to_string());
+            }
+            return Err(format!(
+                "Định dạng modpack không được hỗ trợ ('{}' thiếu modrinth.index.json).",
+                if ext.is_empty() { "unknown" } else { ext.as_str() }
+            ));
+        }
     };
 
+    if let Some(fv) = index.format_version {
+        if fv != 1 {
+            return Err(format!("Phiên bản định dạng .mrpack ({}) chưa được hỗ trợ.", fv));
+        }
+    }
+    if let Some(ref game) = index.game {
+        if game != "minecraft" {
+            return Err(format!("Modpack dành cho '{}' không phải Minecraft.", game));
+        }
+    }
     let mc_version = index
         .dependencies
         .get("minecraft")
-        .cloned()
-        .unwrap_or_default();
-    let fabric_loader = index.dependencies.get("fabric-loader").cloned();
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "modrinth.index.json thiếu phiên bản minecraft trong dependencies.".to_string())?;
+    let (loader, loader_version) = resolve_mrpack_loader(&index.dependencies)?;
     let pack_name = if index.name.trim().is_empty() {
-        "Modpack".to_string()
+        mrpack_path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Modpack")
+            .to_string()
     } else {
         index.name.clone()
     };
 
-    fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
     let client_files: Vec<MrpackFile> = index
         .files
         .into_iter()
@@ -1181,97 +1637,247 @@ pub fn install_mrpack_file(
         })
         .collect();
 
-    let total = client_files.len();
-    set_status(status, &format!("Đang tải {} file của {}...", total, pack_name));
+    let mut validated_files: Vec<(PathBuf, MrpackFile)> = Vec::with_capacity(client_files.len());
+    for mf in client_files {
+        let rel = sanitize_mrpack_rel_path(&mf.path)?;
+        validated_files.push((rel, mf));
+    }
 
-    let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let errs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    const MAX_MRPACK_ENTRIES: usize = 20_000;
+    const MAX_MRPACK_OVERRIDE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_MRPACK_OVERRIDE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
-    client_files.par_iter().for_each(|mf| {
-        let rel = mf.path.trim_start_matches(['/', '\\']);
-        if rel.contains("..") {
-            return;
-        }
-        let dest = game_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let sha1 = mf.hashes.as_ref().and_then(|h| h.sha1.as_deref());
-        let mut ok = false;
-        for url in &mf.downloads {
-            if download_file_verified(client, url, &dest, sha1).is_ok() {
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
-            if let Ok(mut e) = errs.lock() {
-                e.push(rel.to_string());
-            }
-        }
-        let n = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        set_status(status, &format!("Đang cài {} ({}/{})...", pack_name, n, total));
-    });
+    if archive.len() > MAX_MRPACK_ENTRIES {
+        return Err(format!(
+            "Modpack vượt quá giới hạn an toàn ({} > {} mục trong archive).",
+            archive.len(),
+            MAX_MRPACK_ENTRIES
+        ));
+    }
 
-    // Extract overrides/ and client-overrides/
-    set_status(status, &format!("Đang giải nén cấu hình {}...", pack_name));
+    // Pre-validate override entry paths & declared sizes before downloading or touching game_dir
+    let mut declared_override_total: u64 = 0;
     for i in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(i) else { continue };
+        let Ok(entry) = archive.by_index(i) else { continue };
         let name = entry.name().replace('\\', "/");
-        let rel_opt = name
+        if let Some(rel_raw) = name
             .strip_prefix("overrides/")
-            .or_else(|| name.strip_prefix("client-overrides/"));
-        let Some(rel) = rel_opt else { continue };
-        if rel.is_empty() || rel.contains("..") {
-            continue;
-        }
-        let dest = game_dir.join(rel);
-        if entry.is_dir() {
-            let _ = fs::create_dir_all(&dest);
-        } else {
-            if let Some(parent) = dest.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut out) = fs::File::create(&dest) {
-                let _ = std::io::copy(&mut entry, &mut out);
+            .or_else(|| name.strip_prefix("client-overrides/"))
+        {
+            if !rel_raw.is_empty() && !rel_raw.ends_with('/') {
+                sanitize_mrpack_rel_path(rel_raw)?;
+                if entry.size() > MAX_MRPACK_OVERRIDE_ENTRY_BYTES {
+                    return Err(format!(
+                        "Tệp overrides '{}' vượt quá giới hạn dung lượng 128 MB.",
+                        name
+                    ));
+                }
+                declared_override_total = declared_override_total.saturating_add(entry.size());
+                if declared_override_total > MAX_MRPACK_OVERRIDE_TOTAL_BYTES {
+                    return Err("Tổng dung lượng overrides vượt quá giới hạn an toàn 512 MB.".to_string());
+                }
+            } else if rel_raw.contains("..") {
+                return Err(format!("Đường dẫn overrides không an toàn: '{}'", name));
             }
         }
     }
 
-    let failed = errs.lock().map(|e| e.len()).unwrap_or(0);
-    Ok((pack_name, mc_version, fabric_loader, total.saturating_sub(failed)))
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stage_dir = game_dir
+        .parent()
+        .unwrap_or(game_dir)
+        .join(format!(".vn_mrpack_stage_{}_{}", std::process::id(), epoch_ms));
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("Không tạo được vùng tạm modpack: {}", e))?;
+
+    let stage_result: Result<usize, String> = (|| {
+        let total = validated_files.len();
+        set_status(status, &format!("⬇ Đang tải {} file của modpack {} vào vùng tạm...", total, pack_name));
+
+        let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let errs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        validated_files.par_iter().for_each(|(rel, mf)| {
+            let staged_dest = stage_dir.join(rel);
+            if let Some(parent) = staged_dest.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    if let Ok(mut eg) = errs.lock() {
+                        eg.push(format!("{} ({})", rel.display(), e));
+                    }
+                    return;
+                }
+            }
+            let sha1 = mf.hashes.as_ref().and_then(|h| h.sha1.as_deref());
+            let mut ok = false;
+            if mf.downloads.is_empty() {
+                if let Ok(mut eg) = errs.lock() {
+                    eg.push(format!("{} (thiếu URL tải)", rel.display()));
+                }
+                return;
+            }
+            for url in &mf.downloads {
+                let size_ok = |p: &Path| {
+                    mf.file_size
+                        .map(|exp| exp == 0 || fs::metadata(p).map(|m| m.len() == exp).unwrap_or(false))
+                        .unwrap_or(true)
+                };
+                if download_file_verified(client, url, &staged_dest, sha1).is_ok()
+                    && verify_mrpack_hashes(&staged_dest, mf.hashes.as_ref()).is_ok()
+                    && size_ok(&staged_dest)
+                {
+                    ok = true;
+                    break;
+                }
+                let _ = fs::remove_file(&staged_dest);
+            }
+            if !ok {
+                if let Ok(mut eg) = errs.lock() {
+                    eg.push(rel.display().to_string());
+                }
+            }
+            let n = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            set_status(status, &format!("⬇ Đang tải {} ({}/{})...", pack_name, n, total));
+        });
+
+        if let Ok(err_list) = errs.lock() {
+            if !err_list.is_empty() {
+                let sample = err_list.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "Cài modpack thất bại: {}/{} file tải hoặc kiểm tra hash không đạt ({}). Không sửa instance hiện tại — hãy thử tải lại.",
+                    err_list.len(),
+                    total,
+                    sample
+                ));
+            }
+        }
+
+        // Stage overrides/ then client-overrides/ in staging BEFORE modifying game_dir (with decompression cap)
+        set_status(status, &format!("📦 Đang giải nén cấu hình {}...", pack_name));
+        let mut override_rels: Vec<PathBuf> = Vec::new();
+        let mut extracted_override_bytes: u64 = 0;
+        for prefix in ["overrides/", "client-overrides/"] {
+            for i in 0..archive.len() {
+                let Ok(entry) = archive.by_index(i) else { continue };
+                let name = entry.name().replace('\\', "/");
+                let Some(rel_raw) = name.strip_prefix(prefix) else { continue };
+                if rel_raw.is_empty() || entry.is_dir() {
+                    continue;
+                }
+                let rel = sanitize_mrpack_rel_path(rel_raw)?;
+                let remaining = MAX_MRPACK_OVERRIDE_TOTAL_BYTES.saturating_sub(extracted_override_bytes);
+                let staged_ov = stage_dir.join(&rel);
+                if let Some(parent) = staged_ov.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = fs::File::create(&staged_ov).map_err(|e| e.to_string())?;
+                let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out)
+                    .map_err(|e| e.to_string())?;
+                extracted_override_bytes = extracted_override_bytes.saturating_add(copied);
+                if extracted_override_bytes > MAX_MRPACK_OVERRIDE_TOTAL_BYTES {
+                    return Err("Dữ liệu giải nén overrides vượt quá giới hạn an toàn 512 MB.".to_string());
+                }
+                if !override_rels.contains(&rel) {
+                    override_rels.push(rel);
+                }
+            }
+        }
+
+        fs::create_dir_all(game_dir).map_err(|e| format!("Không tạo được thư mục game: {}", e))?;
+
+        let mut all_commit_rels: Vec<PathBuf> = validated_files.iter().map(|(rel, _)| rel.clone()).collect();
+        for rel in override_rels {
+            if !all_commit_rels.contains(&rel) {
+                all_commit_rels.push(rel);
+            }
+        }
+        for rel in &all_commit_rels {
+            let src = stage_dir.join(rel);
+            let dest = game_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::copy(&src, &dest).map_err(|e| format!("Lỗi chép '{}': {}", rel.display(), e))?;
+        }
+
+        let lock = ModpackLockInfo {
+            pack_name: pack_name.clone(),
+            version_id: index.version_id.clone(),
+            mc_version: mc_version.clone(),
+            loader: loader.modrinth_slug().to_string(),
+            loader_version: loader_version.clone(),
+            source: "modrinth-mrpack".to_string(),
+            file_count: total,
+            installed_at_epoch: (epoch_ms / 1000) as u64,
+        };
+        if let Ok(lock_json) = serde_json::to_string_pretty(&lock) {
+            fs::write(game_dir.join(".vn_modpack_lock.json"), lock_json)
+                .map_err(|e| format!("Không ghi được .vn_modpack_lock.json: {}", e))?;
+        }
+
+        Ok(total)
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    let file_count = stage_result?;
+
+    Ok(MrpackInstallResult {
+        pack_name,
+        version_id: index.version_id,
+        mc_version,
+        loader,
+        loader_version,
+        file_count,
+    })
 }
 
-pub fn install_mrpack_from_modrinth(
+pub fn install_mrpack_from_modrinth_v2(
     client: &Client,
     project: &str,
     mc_version: &str,
     loader_slug: &str,
     game_dir: &Path,
     status: &Arc<Mutex<String>>,
-) -> Result<(String, String, Option<String>, usize), String> {
-    let l = format!("[\"{}\"]", if loader_slug.is_empty() || loader_slug == "vanilla" { "fabric" } else { loader_slug });
-    let mut versions = fetch_versions(client, project, Some(&l), Some(mc_version)).unwrap_or_default();
-    if versions.is_empty() {
-        versions = fetch_versions(client, project, None, Some(mc_version)).unwrap_or_default();
-    }
-    if versions.is_empty() {
-        versions = fetch_versions(client, project, None, None).unwrap_or_default();
-    }
-    let ver = versions
+) -> Result<MrpackInstallResult, String> {
+    let loader = loader_slug.trim().to_lowercase();
+    let versions = if loader.is_empty() || loader == "vanilla" {
+        fetch_versions(client, project, None, Some(mc_version))?
+    } else {
+        let l = format!("[\"{}\"]", loader);
+        fetch_versions(client, project, Some(&l), Some(mc_version))?
+    };
+    let ordered = order_versions_by_stability(&versions);
+    let ver = ordered
         .into_iter()
-        .next()
-        .ok_or_else(|| format!("Không tìm thấy bản tải của Modpack '{}'", project))?;
+        .find(|v| {
+            (v.game_versions.is_empty() || v.game_versions.iter().any(|g| g == mc_version))
+                && (loader.is_empty()
+                    || loader == "vanilla"
+                    || v.loaders.is_empty()
+                    || v.loaders.iter().any(|l| l.eq_ignore_ascii_case(&loader)))
+        })
+        .ok_or_else(|| {
+            format!(
+                "Modpack '{}' không có bản tương thích với Minecraft {} ({}).",
+                project, mc_version, loader_slug
+            )
+        })?;
     let file = ver
         .files
         .iter()
         .find(|f| f.primary.unwrap_or(false))
         .or_else(|| ver.files.first())
-        .ok_or_else(|| "Modpack không có file tải.".to_string())?;
-    let tmp = std::env::temp_dir().join(&file.filename);
-    set_status(status, &format!("Đang tải {}...", file.filename));
-    download_file_verified(client, &file.url, &tmp, file.hashes.as_ref().and_then(|h| h.sha1.as_deref()))?;
-    let res = install_mrpack_file(client, &tmp, game_dir, status);
+        .ok_or_else(|| "Modpack không có file .mrpack tải về.".to_string())?;
+    let tmp = std::env::temp_dir().join(format!("vn_dl_{}_{}", std::process::id(), file.filename));
+    set_status(status, &format!("⬇ Đang tải {}...", file.filename));
+    let expected_sha1 = file.hashes.as_ref().and_then(|h| h.sha1.as_deref());
+    let dl_res = download_file_verified(client, &file.url, &tmp, expected_sha1);
+    if let Err(e) = dl_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let res = install_mrpack_file_v2(client, &tmp, game_dir, status);
     let _ = fs::remove_file(&tmp);
     res
 }
@@ -1284,10 +1890,11 @@ mod tests {
     #[test]
     fn test_fps_pack_excludes_heavy_stutter_mods() {
         let slugs: Vec<&str> = FPS_PACK.iter().map(|(s, _)| *s).collect();
-        assert_eq!(slugs.len(), 20);
+        assert_eq!(slugs.len(), 19);
         assert!(!slugs.contains(&"c2me-fabric"));
         assert!(!slugs.contains(&"exordium"));
         assert!(!slugs.contains(&"threadtweak"));
+        assert!(!slugs.contains(&"inventoryhud"), "CurseForge-only InventoryHUD must be excluded");
         assert!(slugs.contains(&"sodium"));
         assert!(slugs.contains(&"lithium"));
     }
@@ -1295,6 +1902,8 @@ mod tests {
     #[test]
     fn test_order_versions_by_stability() {
         let mk = |vn: &str, vt: &str| ProjectVersion {
+            id: String::new(),
+            project_id: String::new(),
             version_number: Some(vn.to_string()),
             version_type: Some(vt.to_string()),
             game_versions: Vec::new(),
@@ -1340,5 +1949,363 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         assert_eq!(mid.as_deref(), Some("c2me-opts-natives-math"));
         assert_eq!(req_java, Some(25));
+    }
+
+    #[test]
+    fn test_search_hit_strict_instance_compatibility() {
+        let hit = SearchHit {
+            project_id: "AANobbMI".into(),
+            slug: "sodium".into(),
+            title: "Sodium".into(),
+            description: "Fast renderer".into(),
+            author: "jellysquid3".into(),
+            downloads: 100_000,
+            icon_url: Some("https://cdn.modrinth.com/icon.png".into()),
+            versions: vec!["1.21.11".into(), "26.3".into()],
+            categories: vec!["optimization".into(), "fabric".into(), "neoforge".into()],
+            latest_version: Some("0.9.3".into()),
+        };
+        assert!(hit.supports_instance(ContentKind::Mod, "26.3", "fabric"));
+        assert!(hit.supports_instance(ContentKind::Mod, "1.21.11", "neoforge"));
+        assert!(!hit.supports_instance(ContentKind::Mod, "1.21.11", "forge"));
+        assert!(!hit.supports_instance(ContentKind::Mod, "1.21.10", "fabric"), "No close-enough MC fallback");
+        assert!(!hit.supports_instance(ContentKind::Mod, "26.3", "vanilla"));
+    }
+
+    #[test]
+    fn test_mrpack_sanitize_paths_and_rejects_curseforge_or_manual_dir() {
+        assert!(sanitize_mrpack_rel_path("../evil.jar").is_err());
+        assert!(sanitize_mrpack_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_mrpack_rel_path("C:\\Windows\\system.dll").is_err());
+        assert_eq!(
+            sanitize_mrpack_rel_path("mods/sodium-0.9.3.jar").unwrap(),
+            PathBuf::from("mods").join("sodium-0.9.3.jar")
+        );
+
+        let base = std::env::temp_dir().join(format!("vn_mrpack_fmt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("manual_mods")).unwrap();
+        let game_dir = base.join("game");
+        let client = crate::mojang::build_http_client(5).unwrap();
+        let status = Arc::new(Mutex::new(String::new()));
+
+        // Directory is rejected cleanly
+        let err_dir = install_mrpack_file_v2(&client, &base.join("manual_mods"), &game_dir, &status).unwrap_err();
+        assert!(err_dir.contains("thư mục thường"));
+
+        // CurseForge zip is rejected cleanly
+        let cf_zip = base.join("cf-pack.zip");
+        {
+            let f = fs::File::create(&cf_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("manifest.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"{"minecraft":{"version":"1.20.1"}}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let err_cf = install_mrpack_file_v2(&client, &cf_zip, &game_dir, &status).unwrap_err();
+        assert!(err_cf.contains("CurseForge"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mrpack_staged_sha512_rollback_and_lockfile() {
+        use sha1::{Digest, Sha1};
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("vn_mrpack_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let payload = b"PK_DUMMY_MOD_CONTENT_FOR_MRPACK_TEST";
+        let sha1_hex = {
+            let mut h = Sha1::new();
+            h.update(payload);
+            format!("{:x}", h.finalize())
+        };
+        let sha512_hex = crate::mojang::sha512_bytes_hex(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_vec = payload.to_vec();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_s = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_s.contains("GET /ok.jar") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_vec.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&payload_vec);
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let status = Arc::new(Mutex::new(String::new()));
+
+        // 1. Failing download pack -> MUST abort without extracting overrides or writing lockfile
+        let fail_pack = base.join("fail.mrpack");
+        {
+            let f = fs::File::create(&fail_pack).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            let idx = serde_json::json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "1.0.0",
+                "name": "FailPack",
+                "dependencies": {"minecraft": "26.3", "neoforge": "26.3.0.1"},
+                "files": [{
+                    "path": "mods/missing.jar",
+                    "downloads": [format!("http://{}/missing.jar", addr)],
+                    "hashes": {"sha1": sha1_hex, "sha512": sha512_hex}
+                }]
+            });
+            zw.write_all(idx.to_string().as_bytes()).unwrap();
+            zw.start_file("overrides/options.txt", opts).unwrap();
+            zw.write_all(b"fov:1.0\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let fail_err = install_mrpack_file_v2(&client, &fail_pack, &game_dir, &status).unwrap_err();
+        assert!(fail_err.contains("thất bại"));
+        assert!(!game_dir.join("options.txt").exists(), "Failed pack must NOT extract partial overrides");
+        assert!(!game_dir.join(".vn_modpack_lock.json").exists());
+
+        // 2. Valid SHA1+SHA512 NeoForge pack -> installs files, overrides, loader, & lockfile
+        let ok_pack = base.join("ok.mrpack");
+        {
+            let f = fs::File::create(&ok_pack).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            let idx = serde_json::json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "2.6.0",
+                "name": "NeoPack",
+                "dependencies": {"minecraft": "26.3", "neoforge": "26.3.0.12"},
+                "files": [{
+                    "path": "mods/sample.jar",
+                    "downloads": [format!("http://{}/ok.jar", addr)],
+                    "hashes": {"sha1": sha1_hex, "sha512": sha512_hex}
+                }]
+            });
+            zw.write_all(idx.to_string().as_bytes()).unwrap();
+            zw.start_file("overrides/config/sample.txt", opts).unwrap();
+            zw.write_all(b"ok=true\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let ok = install_mrpack_file_v2(&client, &ok_pack, &game_dir, &status).unwrap();
+        assert_eq!(ok.pack_name, "NeoPack");
+        assert_eq!(ok.mc_version, "26.3");
+        assert_eq!(ok.loader, crate::config::ModLoader::NeoForge);
+        assert_eq!(ok.loader_version.as_deref(), Some("26.3.0.12"));
+        assert!(game_dir.join("mods").join("sample.jar").exists());
+        assert!(game_dir.join("config").join("sample.txt").exists());
+        assert!(game_dir.join(".vn_modpack_lock.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_staged_mod_install_aborts_on_existing_conflict() {
+        let base = std::env::temp_dir().join(format!("vn_mod_stage_cnf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let stage = base.join("stage");
+        let mods = base.join("mods");
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&mods).unwrap();
+
+        let mk = |path: &Path, json: &str| {
+            let f = fs::File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        };
+
+        mk(&mods.join("sodium-0.9.3.jar"), r#"{"id":"sodium","version":"0.9.3"}"#);
+        mk(&stage.join("old-iris.jar"), r#"{"id":"iris","version":"1.0.0","depends":{"sodium":"<0.9.0"}}"#);
+
+        let err = verify_staged_mods_before_commit(&stage, &mods, "fabric", "26.3").unwrap_err();
+        assert!(err.contains("sodium"));
+
+        // Nested JAR-in-JAR inside a staged mod must satisfy dependency cleanly without false missing-dep errors
+        let stage_ok = base.join("stage_nested");
+        let mods_ok = base.join("mods_nested");
+        fs::create_dir_all(&stage_ok).unwrap();
+        fs::create_dir_all(&mods_ok).unwrap();
+        {
+            let mut sub_bytes = Vec::new();
+            {
+                let cur = std::io::Cursor::new(&mut sub_bytes);
+                let mut szw = zip::ZipWriter::new(cur);
+                szw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+                szw.write_all(br#"{"id":"lib-sub","version":"2.1.0"}"#).unwrap();
+                szw.finish().unwrap();
+            }
+            let f = fs::File::create(stage_ok.join("outer-mod.jar")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"{"id":"outer-mod","version":"1.0.0","depends":{"lib-sub":">=2.0.0"}}"#).unwrap();
+            zw.start_file("META-INF/jars/lib-sub-2.1.0.jar", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&sub_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        verify_staged_mods_before_commit(&stage_ok, &mods_ok, "fabric", "26.3").unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fault_injection_http_errors_mrpack_env_and_archive_bounds() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("vn_modrinth_fi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let gd = base.join("game");
+        fs::create_dir_all(gd.join("mods")).unwrap();
+        let existing_mod = gd.join("mods").join("keep-existing.jar");
+        fs::write(&existing_mod, b"original").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("/404") {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if req.contains("/429") {
+                    let _ = stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if req.contains("/503") {
+                    let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if req.contains("/trunc") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nabc");
+                } else if req.contains("/good.jar") {
+                    let payload = b"fake-valid-client-mod-bytes";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(payload);
+                }
+            }
+        });
+
+        let client = crate::mojang::build_http_client(10).unwrap();
+        let status = Arc::new(Mutex::new(String::new()));
+
+        for code_path in ["404", "429", "503", "trunc"] {
+            let err = download_file_verified(
+                &client,
+                &format!("http://{}/{}", addr, code_path),
+                &base.join(format!("{}.jar", code_path)),
+                None,
+            )
+            .unwrap_err();
+            assert!(!err.is_empty(), "Expected error for fault /{}", code_path);
+        }
+
+        // .mrpack with server-only entry (must be skipped cleanly), valid client entry + overrides/ + client-overrides/
+        let good_payload = b"fake-valid-client-mod-bytes";
+        let good_sha1 = {
+            use sha1::{Digest, Sha1};
+            let mut h = Sha1::new();
+            h.update(good_payload);
+            format!("{:x}", h.finalize())
+        };
+        let mrpack_ok = base.join("client_server_env.mrpack");
+        {
+            let f = fs::File::create(&mrpack_ok).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let idx = serde_json::json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "v1",
+                "name": "Env Filter Pack",
+                "dependencies": { "minecraft": "1.21.11", "fabric-loader": "0.18.4" },
+                "files": [
+                    {
+                        "path": "mods/server-only.jar",
+                        "env": { "client": "unsupported", "server": "required" },
+                        "hashes": { "sha1": "0000000000000000000000000000000000000000" },
+                        "downloads": [format!("http://{}/404", addr)],
+                        "fileSize": 100
+                    },
+                    {
+                        "path": "mods/client-ok.jar",
+                        "env": { "client": "required", "server": "optional" },
+                        "hashes": { "sha1": good_sha1 },
+                        "downloads": [format!("http://{}/good.jar", addr)],
+                        "fileSize": good_payload.len()
+                    }
+                ]
+            });
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(serde_json::to_string(&idx).unwrap().as_bytes()).unwrap();
+            zw.start_file("overrides/config/common.txt", opts).unwrap();
+            zw.write_all(b"common_cfg").unwrap();
+            zw.start_file("client-overrides/options.txt", opts).unwrap();
+            zw.write_all(b"fov:1.0").unwrap();
+            zw.finish().unwrap();
+        }
+        let res = install_mrpack_file_v2(&client, &mrpack_ok, &gd, &status).unwrap();
+        assert_eq!(res.file_count, 1);
+        assert!(gd.join("mods/client-ok.jar").exists());
+        assert!(!gd.join("mods/server-only.jar").exists(), "Server-only mod must be skipped cleanly");
+        assert!(gd.join("config/common.txt").exists());
+        assert!(gd.join("options.txt").exists());
+        assert!(existing_mod.exists());
+
+        // Path traversal inside overrides/ must reject BEFORE touching game_dir
+        let mrpack_trav = base.join("trav.mrpack");
+        {
+            let f = fs::File::create(&mrpack_trav).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let idx = serde_json::json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "v1",
+                "name": "Trav Pack",
+                "dependencies": { "minecraft": "1.21.11", "fabric-loader": "0.18.4" },
+                "files": []
+            });
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(serde_json::to_string(&idx).unwrap().as_bytes()).unwrap();
+            zw.start_file("overrides/../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(install_mrpack_file_v2(&client, &mrpack_trav, &gd, &status).is_err());
+
+        stop_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
     }
 }

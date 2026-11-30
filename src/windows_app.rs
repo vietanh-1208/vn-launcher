@@ -1,3 +1,4 @@
+use std::path::Path;
 #[cfg(windows)]
 use std::fs;
 use std::path::PathBuf;
@@ -5,6 +6,82 @@ use std::path::PathBuf;
 use std::process::Command;
 #[cfg(windows)]
 use std::thread;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebView2Status {
+    Ready,
+    MissingLoaderDll { expected_path: PathBuf },
+    MissingRuntime,
+}
+
+#[allow(dead_code)]
+pub fn check_webview2_loader_dll_at(exe_dir: &Path) -> Result<PathBuf, PathBuf> {
+    let dll = exe_dir.join("WebView2Loader.dll");
+    if dll.is_file() {
+        Ok(dll)
+    } else {
+        Err(dll)
+    }
+}
+
+#[cfg(windows)]
+pub fn is_webview2_runtime_installed() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let keys = [
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        r"HKCU\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    ];
+    for key in keys {
+        if let Ok(out) = Command::new("reg")
+            .args(["query", key, "/v", "pv"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if s.contains("pv") && !s.contains("0.0.0.0") {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        let app_dir = PathBuf::from(pf86).join("Microsoft").join("EdgeWebView").join("Application");
+        if app_dir.is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_webview2_runtime_installed() -> bool {
+    false
+}
+
+/// Probes WebView2 readiness by separating `WebView2Loader.dll` presence next to `exe_dir`
+/// from system `Microsoft Edge WebView2 Runtime` installation.
+#[allow(dead_code)]
+pub fn probe_webview2_status_for_dir(exe_dir: &Path) -> WebView2Status {
+    if let Err(expected_path) = check_webview2_loader_dll_at(exe_dir) {
+        return WebView2Status::MissingLoaderDll { expected_path };
+    }
+    if !is_webview2_runtime_installed() {
+        return WebView2Status::MissingRuntime;
+    }
+    WebView2Status::Ready
+}
+
+#[cfg(windows)]
+pub fn probe_current_webview2_status() -> WebView2Status {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    probe_webview2_status_for_dir(&exe_dir)
+}
 
 #[allow(dead_code)]
 pub fn installed_app_exe_path() -> PathBuf {
@@ -62,10 +139,11 @@ pub fn install_windows_app(app_version: &str, force_shortcuts: bool) {
     let dir_str = target_dir.to_string_lossy().to_string();
     let start_str = start_lnk.to_string_lossy().to_string();
     let ver_str = app_version.to_string();
+    let pub_str = crate::branding::author_name();
 
     thread::spawn(move || {
         let ps_script = format!(
-            r#"$exe = '{exe}'; $dir = '{dir}'; $startLnk = '{start}'; $ver = '{ver}';
+            r#"$exe = '{exe}'; $dir = '{dir}'; $startLnk = '{start}'; $ver = '{ver}'; $pub = '{pub_name}';
 $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'VN Launcher.lnk';
 $wsh = New-Object -ComObject WScript.Shell;
 foreach ($lnkPath in @($startLnk, $deskLnk)) {{
@@ -81,7 +159,7 @@ New-Item -Path $uninst -Force | Out-Null;
 Set-ItemProperty -Path $uninst -Name 'DisplayName' -Value 'VN Launcher';
 Set-ItemProperty -Path $uninst -Name 'DisplayIcon' -Value "$exe,0";
 Set-ItemProperty -Path $uninst -Name 'DisplayVersion' -Value $ver;
-Set-ItemProperty -Path $uninst -Name 'Publisher' -Value 'Nguyễn Trọng Việt Anh (Vanh)';
+Set-ItemProperty -Path $uninst -Name 'Publisher' -Value $pub;
 Set-ItemProperty -Path $uninst -Name 'InstallLocation' -Value $dir;
 Set-ItemProperty -Path $uninst -Name 'UninstallString' -Value "`"$exe`" --uninstall";
 Set-ItemProperty -Path $uninst -Name 'NoModify' -Value 1 -Type DWord;
@@ -96,6 +174,7 @@ foreach ($ap in @('VN Launcher.exe','vn-launcher.exe')) {{
             dir = dir_str.replace('\'', "''"),
             start = start_str.replace('\'', "''"),
             ver = ver_str.replace('\'', "''"),
+            pub_name = pub_str.replace('\'', "''"),
         );
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script]);
@@ -134,3 +213,31 @@ Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\vn-launch
 
 #[cfg(not(windows))]
 pub fn uninstall_windows_app() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_webview2_loader_dll_detection_separates_missing_dll() {
+        let dir = std::env::temp_dir().join(format!("vn_wv2_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        match probe_webview2_status_for_dir(&dir) {
+            WebView2Status::MissingLoaderDll { expected_path } => {
+                assert!(expected_path.ends_with("WebView2Loader.dll"));
+            }
+            other => panic!("Expected MissingLoaderDll when DLL is absent, got {:?}", other),
+        }
+
+        std::fs::write(dir.join("WebView2Loader.dll"), b"stub").unwrap();
+        let after = probe_webview2_status_for_dir(&dir);
+        assert!(
+            matches!(after, WebView2Status::Ready | WebView2Status::MissingRuntime),
+            "Once WebView2Loader.dll exists, check must report Ready or MissingRuntime (not MissingLoaderDll)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

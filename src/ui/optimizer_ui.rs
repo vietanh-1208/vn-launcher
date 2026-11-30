@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{max_ram_mb, total_ram_mb, InstanceConfig, ModLoader, OptimizationProfile};
+use crate::optimize_pack::OptimizeEligibility;
 use crate::optimizer::{
     recommended_ram_for_profile, resolve_profile, EffectiveProfile, HardwareInfo,
 };
@@ -9,6 +10,7 @@ pub struct PerformanceActions {
     pub save: bool,
     pub optimize_gfx: bool,
     pub install_fps: bool,
+    pub undo_optimize: bool,
 }
 
 pub fn render_performance_card(
@@ -19,11 +21,14 @@ pub fn render_performance_card(
     has_sodium: bool,
     has_bobby: bool,
     has_dh: bool,
+    eligibility: &OptimizeEligibility,
+    can_undo: bool,
 ) -> PerformanceActions {
     let mut actions = PerformanceActions {
         save: false,
         optimize_gfx: false,
         install_fps: false,
+        undo_optimize: false,
     };
 
     let total_ram = if hw.ram_mb > 0 { hw.ram_mb as u32 } else { total_ram_mb() as u32 };
@@ -72,7 +77,7 @@ pub fn render_performance_card(
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Chế độ tối ưu:").color(TEXT));
+            ui.label(RichText::new("Chế độ tối ưu:").color(pal().text));
             for mode in [
                 OptimizationProfile::Auto,
                 OptimizationProfile::Low,
@@ -96,7 +101,7 @@ pub fn render_performance_card(
                     inst.ram_mb as f32 / 1024.0,
                     max_ram as f32 / 1024.0
                 ))
-                .color(TEXT),
+                .color(pal().text),
             );
             if ui
                 .add(
@@ -139,7 +144,7 @@ pub fn render_performance_card(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Cửa sổ game").color(TEXT));
+            ui.label(RichText::new("Cửa sổ game").color(pal().text));
             if ui.checkbox(&mut inst.fullscreen, "Toàn màn hình").changed() {
                 actions.save = true;
             }
@@ -182,22 +187,59 @@ pub fn render_performance_card(
             );
         });
 
-        if !has_sodium {
+        if !has_sodium || can_undo {
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                hint(
-                    ui,
-                    "Tự lọc & cài bộ mod tối ưu tương thích riêng cho phiên bản Minecraft, loader và Java đang chọn.",
-                );
-                let btn_txt = if inst.loader == ModLoader::Vanilla {
-                    "Cài gói tăng FPS (Chọn Loader)"
-                } else {
-                    "Cài gói tăng FPS"
-                };
-                if ui.add_enabled(!busy, btn_soft(btn_txt)).clicked() {
-                    actions.install_fps = true;
-                }
-            });
+            let (opt_enabled, opt_btn_text, opt_reason) = match eligibility {
+                OptimizeEligibility::Eligible(_) => (
+                    !busy,
+                    "⚡ Tự động cài mod tối ưu (Xem trước)",
+                    "Đã có manifest xác minh cho phiên bản & loader này; sẽ cho xem trước Thêm/Thay thế/Gỡ trước khi ghi vào mods/.".to_string(),
+                ),
+                OptimizeEligibility::DisabledVanilla { reason } => (
+                    !busy,
+                    "Cài gói tăng FPS (Chọn Loader)",
+                    reason.clone(),
+                ),
+                OptimizeEligibility::DisabledOutOfScope { reason } => (
+                    false,
+                    "Tự động cài mod tối ưu (Không hỗ trợ bản này)",
+                    reason.clone(),
+                ),
+                OptimizeEligibility::DisabledModpack { reason, .. } => (
+                    false,
+                    "Tự động cài mod tối ưu (Khóa cho Modpack)",
+                    reason.clone(),
+                ),
+                OptimizeEligibility::DisabledUnsupported { reason } => (
+                    false,
+                    "Tự động cài mod tối ưu (Chưa hỗ trợ)",
+                    reason.clone(),
+                ),
+                OptimizeEligibility::DisabledUnverified { reason } => (
+                    false,
+                    "Tự động cài mod tối ưu (Chưa xác minh)",
+                    reason.clone(),
+                ),
+            };
+            if !has_sodium {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(opt_enabled, btn_soft(opt_btn_text)).clicked() {
+                        actions.install_fps = true;
+                    }
+                    if can_undo && ui.add_enabled(!busy, btn_soft("↩ Hoàn tác bộ mod vừa cài")).clicked() {
+                        actions.undo_optimize = true;
+                    }
+                });
+                ui.add_space(3.0);
+                hint(ui, &opt_reason);
+            } else if can_undo {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!busy, btn_soft("↩ Hoàn tác bộ mod tối ưu vừa cài")).clicked() {
+                        actions.undo_optimize = true;
+                    }
+                });
+            }
+            let _ = ModLoader::Vanilla;
         }
     });
 

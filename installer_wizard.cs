@@ -10,19 +10,31 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("VN Launcher Setup")]
-[assembly: AssemblyDescription("Trình cài đặt VN Launcher 2.0 (Minecraft: Java Edition)")]
+[assembly: AssemblyDescription("Trình cài đặt VN Launcher (Minecraft: Java Edition)")]
 [assembly: AssemblyCompany("Nguyễn Trọng Việt Anh (Vanh)")]
 [assembly: AssemblyProduct("VN Launcher")]
 [assembly: AssemblyCopyright("Copyright © 2026 Nguyễn Trọng Việt Anh (Vanh)")]
-[assembly: AssemblyVersion("2.5.2.0")]
-[assembly: AssemblyFileVersion("2.5.2.0")]
+[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyFileVersion("2.6.0.0")]
 
 namespace VNLauncherSetup
 {
     public class SetupWizard : Form
     {
+        public const string AppVersion = "2.6.0";
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, System.Text.StringBuilder lpExeName, ref int lpdwSize);
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
         private int pageIndex = 0;
         private Panel pageWelcome;
@@ -47,7 +59,7 @@ namespace VNLauncherSetup
 
         public SetupWizard()
         {
-            this.Text = "Trình cài đặt — VN Launcher 2.0";
+            this.Text = "Trình cài đặt — VN Launcher " + AppVersion;
             this.ClientSize = new Size(520, 375);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -106,7 +118,7 @@ namespace VNLauncherSetup
             // Page 0: Welcome
             pageWelcome = CreateSidebarPage(
                 "Chào mừng đến với Trình cài đặt VN Launcher",
-                "Trình cài đặt này sẽ cài đặt VN Launcher 2.0 (Minecraft: Java Edition Launcher) do Nguyễn Trọng Việt Anh (Vanh) phát triển.\r\n\r\n" +
+                "Trình cài đặt này sẽ cài đặt VN Launcher v" + AppVersion + " (Minecraft: Java Edition Launcher) do Nguyễn Trọng Việt Anh (Vanh) phát triển.\r\n\r\n" +
                 "• Giao diện Tiếng Việt, mã nguồn mở (MIT)\r\n" +
                 "• Tích hợp sẵn bộ 22 Mod Tối Ưu Ultra FPS & mở khóa 1024 đoạn tuỳ chọn\r\n" +
                 "• Tự động tải Java & quản lý đa phiên bản độc lập\r\n\r\n" +
@@ -208,7 +220,7 @@ namespace VNLauncherSetup
             // Page 3: Finish
             pageFinish = CreateSidebarPage(
                 "Hoàn tất cài đặt VN Launcher",
-                "Trình cài đặt đã cài đặt xong VN Launcher 2.0 lên máy tính của bạn.\r\n\r\n" +
+                "Trình cài đặt đã cài đặt xong VN Launcher " + AppVersion + " lên máy tính của bạn.\r\n\r\n" +
                 "Bạn có thể mở ứng dụng bất cứ lúc nào từ biểu tượng ngoài Desktop hoặc gõ \"VN Launcher\" trong thanh tìm kiếm Windows (Start Menu).\r\n\r\n" +
                 "Nhấn \"Hoàn tất\" để đóng trình cài đặt.",
                 true
@@ -254,7 +266,7 @@ namespace VNLauncherSetup
                 using (SolidBrush sb2 = new SolidBrush(Color.FromArgb(134, 239, 172)))
                 {
                     StringFormat sf = new StringFormat { Alignment = StringAlignment.Center };
-                    e.Graphics.DrawString("Version 2.0 · Rust Edition", f2, sb2, new RectangleF(0, 148, 164, 20), sf);
+                    e.Graphics.DrawString("Version " + AppVersion + " · Rust Edition", f2, sb2, new RectangleF(0, 148, 164, 20), sf);
                 }
             };
             p.Controls.Add(sidebar);
@@ -442,7 +454,11 @@ namespace VNLauncherSetup
         {
             try
             {
-                string targetDir = txtInstallDir.Text.Trim();
+                string rawTargetDir = txtInstallDir.Text.Trim();
+                if (string.IsNullOrWhiteSpace(rawTargetDir))
+                    throw new Exception("Vui lòng chọn thư mục cài đặt hợp lệ.");
+
+                string targetDir = NormalizePath(rawTargetDir);
                 bool makeDesktop = chkDesktop.Checked;
                 bool makeStart = chkStartMenu.Checked;
 
@@ -450,43 +466,22 @@ namespace VNLauncherSetup
                 Directory.CreateDirectory(targetDir);
                 Thread.Sleep(250);
 
-                // Stop any running instance of VN Launcher.exe in targetDir so file can be updated
-                foreach (Process p in Process.GetProcessesByName("VN Launcher"))
-                {
-                    try { p.Kill(); p.WaitForExit(1500); } catch { }
-                }
-
                 string targetExe = Path.Combine(targetDir, "VN Launcher.exe");
-                LogStep(35, "Đang trích xuất ứng dụng VN Launcher.exe...", "Giải nén: VN Launcher.exe -> " + targetExe);
+                StopTargetProcesses(targetExe, targetDir, 0);
 
-                using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("VNLauncher.exe"))
-                {
-                    if (resStream == null)
-                        throw new Exception("Không tìm thấy gói tài nguyên VNLauncher.exe bên trong bộ cài.");
-                    using (FileStream fs = new FileStream(targetExe, FileMode.Create, FileAccess.Write))
-                    {
-                        resStream.CopyTo(fs);
-                    }
-                }
-                using (Stream dllStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("WebView2Loader.dll"))
-                {
-                    if (dllStream != null)
-                    {
-                        string targetDll = Path.Combine(targetDir, "WebView2Loader.dll");
-                        using (FileStream fs = new FileStream(targetDll, FileMode.Create, FileAccess.Write))
-                        {
-                            dllStream.CopyTo(fs);
-                        }
-                    }
-                }
+                LogStep(35, "Đang trích xuất ứng dụng VN Launcher.exe...", "Giải nén: VN Launcher.exe -> " + targetExe);
+                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói tài nguyên VNLauncher.exe bên trong bộ cài.");
+
+                string targetDll = Path.Combine(targetDir, "WebView2Loader.dll");
+                WriteEmbeddedResourceSafely("WebView2Loader.dll", targetDll, "Thiếu tệp WebView2Loader.dll đi kèm trong bộ cài đặt VN Launcher.");
                 Thread.Sleep(300);
 
                 LogStep(60, "Đang cấu hình thư mục dữ liệu trong AppData...", "Lưu cấu hình: %APPDATA%\\VNLauncher\\vn_launcher_config.json");
                 string cfgDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VNLauncher");
                 Directory.CreateDirectory(cfgDir);
                 string cfgFile = Path.Combine(cfgDir, "vn_launcher_config.json");
-                string defaultAppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".vn_launcher");
-                string customDirEscaped = (string.Equals(Path.GetFullPath(targetDir), Path.GetFullPath(defaultAppDataDir), StringComparison.OrdinalIgnoreCase))
+                string defaultAppDataDir = NormalizePath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".vn_launcher"));
+                string customDirEscaped = string.Equals(targetDir, defaultAppDataDir, StringComparison.OrdinalIgnoreCase)
                     ? ""
                     : targetDir.Replace("\\", "\\\\");
 
@@ -519,7 +514,7 @@ namespace VNLauncherSetup
                     {
                         k.SetValue("DisplayName", "VN Launcher");
                         k.SetValue("DisplayIcon", targetExe + ",0");
-                        k.SetValue("DisplayVersion", "2.0.0");
+                        k.SetValue("DisplayVersion", AppVersion);
                         k.SetValue("Publisher", "Nguyễn Trọng Việt Anh (Vanh)");
                         k.SetValue("InstallLocation", targetDir);
                         k.SetValue("UninstallString", "\"" + targetExe + "\" --uninstall");
@@ -540,7 +535,7 @@ namespace VNLauncherSetup
                 }
 
                 installedExePath = targetExe;
-                LogStep(100, "Đã cài đặt hoàn tất!", "✓ Hoàn tất cài đặt VN Launcher 2.0!");
+                LogStep(100, "Đã cài đặt hoàn tất!", "✓ Hoàn tất cài đặt VN Launcher " + AppVersion + "!");
                 Thread.Sleep(350);
 
                 this.Invoke(new Action(() => ShowPage(3)));
@@ -555,8 +550,148 @@ namespace VNLauncherSetup
             }
         }
 
+        public static string NormalizePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try
+            {
+                return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+
+        public static bool ShouldStopProcessForTarget(string processExePath, string targetExePath, string targetDir)
+        {
+            string normProc = NormalizePath(processExePath);
+            if (string.IsNullOrEmpty(normProc)) return false;
+
+            string normTargetExe = NormalizePath(targetExePath);
+            if (!string.IsNullOrEmpty(normTargetExe) &&
+                string.Equals(normProc, normTargetExe, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string normTargetDir = NormalizePath(targetDir);
+            if (string.IsNullOrEmpty(normTargetDir)) return false;
+
+            string procDir = NormalizePath(Path.GetDirectoryName(normProc));
+            string procFile = Path.GetFileName(normProc);
+            return string.Equals(procDir, normTargetDir, StringComparison.OrdinalIgnoreCase) &&
+                   (string.Equals(procFile, "VN Launcher.exe", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(procFile, "vn-launcher.exe", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string TryGetProcessPath(Process p)
+        {
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.Id);
+                if (hProc != IntPtr.Zero)
+                {
+                    var sb = new System.Text.StringBuilder(1024);
+                    int size = sb.Capacity;
+                    if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
+                    {
+                        return sb.ToString();
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                {
+                    try { CloseHandle(hProc); } catch { }
+                }
+            }
+
+            try
+            {
+                if (p.MainModule != null) return p.MainModule.FileName ?? "";
+            }
+            catch { }
+            return "";
+        }
+
+        private static void StopTargetProcesses(string targetExe, string targetDir, int graceChecksBeforeKill)
+        {
+            string[] candidateNames = new[] { "VN Launcher", "vn-launcher" };
+            int maxIterations = graceChecksBeforeKill > 0 ? graceChecksBeforeKill + 10 : 1;
+            for (int i = 0; i < maxIterations; i++)
+            {
+                bool anyRunning = false;
+                foreach (string name in candidateNames)
+                {
+                    Process[] procs;
+                    try { procs = Process.GetProcessesByName(name); }
+                    catch { continue; }
+
+                    foreach (Process p in procs)
+                    {
+                        try
+                        {
+                            string exePath = TryGetProcessPath(p);
+                            if (!ShouldStopProcessForTarget(exePath, targetExe, targetDir))
+                                continue;
+
+                            anyRunning = true;
+                            if (i >= graceChecksBeforeKill)
+                            {
+                                try
+                                {
+                                    p.Kill();
+                                    p.WaitForExit(1500);
+                                }
+                                catch { }
+                            }
+                        }
+                        finally
+                        {
+                            try { p.Dispose(); } catch { }
+                        }
+                    }
+                }
+                if (!anyRunning) break;
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void WriteEmbeddedResourceSafely(string resourceName, string destinationPath, string missingMessage)
+        {
+            using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+            {
+                if (resStream == null)
+                    throw new Exception(missingMessage);
+
+                string tmpPath = destinationPath + ".tmp";
+                try
+                {
+                    using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        resStream.CopyTo(fs);
+                        fs.Flush();
+                    }
+                    if (File.Exists(destinationPath))
+                        File.Delete(destinationPath);
+                    File.Move(tmpPath, destinationPath);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    throw;
+                }
+            }
+        }
+
         private static void CreateShortcut(string lnkPath, string targetExe, string workDir)
         {
+            string parentDir = Path.GetDirectoryName(lnkPath);
+            if (!string.IsNullOrEmpty(parentDir)) Directory.CreateDirectory(parentDir);
             Type t = Type.GetTypeFromProgID("WScript.Shell");
             if (t == null) return;
             dynamic shell = Activator.CreateInstance(t);
@@ -579,46 +714,20 @@ namespace VNLauncherSetup
                         ".vn_launcher"
                     );
                 }
+                targetDir = NormalizePath(targetDir);
                 Directory.CreateDirectory(targetDir);
                 string targetExe = Path.Combine(targetDir, "VN Launcher.exe");
 
-                for (int i = 0; i < 15; i++)
-                {
-                    var procs = Process.GetProcessesByName("VN Launcher");
-                    var procs2 = Process.GetProcessesByName("vn-launcher");
-                    if (procs.Length == 0 && procs2.Length == 0) break;
-                    if (i >= 5)
-                    {
-                        foreach (var p in procs) { try { p.Kill(); } catch { } }
-                        foreach (var p in procs2) { try { p.Kill(); } catch { } }
-                    }
-                    Thread.Sleep(250);
-                }
+                StopTargetProcesses(targetExe, targetDir, 5);
 
-                using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("VNLauncher.exe"))
-                {
-                    if (res == null) throw new Exception("Không tìm thấy gói ứng dụng nhúng.");
-                    using (FileStream fs = File.Create(targetExe))
-                    {
-                        res.CopyTo(fs);
-                    }
-                }
-                using (Stream dllRes = Assembly.GetExecutingAssembly().GetManifestResourceStream("WebView2Loader.dll"))
-                {
-                    if (dllRes != null)
-                    {
-                        using (FileStream fs = File.Create(Path.Combine(targetDir, "WebView2Loader.dll")))
-                        {
-                            dllRes.CopyTo(fs);
-                        }
-                    }
-                }
+                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói ứng dụng nhúng.");
+                WriteEmbeddedResourceSafely("WebView2Loader.dll", Path.Combine(targetDir, "WebView2Loader.dll"), "Thiếu WebView2Loader.dll trong gói cập nhật.");
 
                 try
                 {
                     using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VNLauncher"))
                     {
-                        if (k != null) k.SetValue("DisplayVersion", "2.5.2");
+                        if (k != null) k.SetValue("DisplayVersion", AppVersion);
                     }
                 }
                 catch { }

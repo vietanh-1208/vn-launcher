@@ -1,19 +1,25 @@
 use crate::config::{InstanceConfig, LauncherConfig, ModLoader};
 use crate::fabric::ensure_fabric_loader;
-use crate::java::{ensure_java_runtime, recommended_java_major};
+use crate::java::{ensure_java_runtime, recommended_java_major, verify_java_executable};
 use crate::modloader::ensure_forge_or_neoforge;
-use crate::modrinth::{has_mod, install_project, ContentKind};
+use crate::modrinth::{has_mod, install_project_for_loader, ContentKind};
 use crate::mojang::{build_http_client, ensure_vanilla_version};
 use crate::optimizer::{
-    apply_offline_skin, build_jvm_args_for_dir, ensure_distant_horizons_render_distance,
-    ensure_high_perf_gpu, has_distant_horizons_mod, patch_bobby, patch_distant_horizons,
-    prepare_game_dir,
-    HardwareInfo,
+    apply_offline_skin, build_jvm_args, configure_elyby_skin_loader, ensure_high_perf_gpu,
+    prepare_game_dir, HardwareInfo,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+
+pub struct LaunchedProcessInfo {
+    pub child: Child,
+    pub java_exe: PathBuf,
+    pub java_banner: String,
+    pub java_major: u32,
+    pub masked_cmd_summary: String,
+}
 
 pub struct LaunchAccount {
     pub username: String,
@@ -45,6 +51,18 @@ pub fn prepare_and_launch(
     status: &Arc<Mutex<String>>,
 ) -> Result<Child, String> {
     prepare_and_launch_inner(config, instance, account, override_server, hw, status, &[])
+        .map(|info| info.child)
+}
+
+pub fn prepare_and_launch_with_details(
+    config: &LauncherConfig,
+    instance: &InstanceConfig,
+    account: &LaunchAccount,
+    override_server: Option<String>,
+    hw: &HardwareInfo,
+    status: &Arc<Mutex<String>>,
+) -> Result<LaunchedProcessInfo, String> {
+    prepare_and_launch_inner(config, instance, account, override_server, hw, status, &[])
 }
 
 #[cfg(test)]
@@ -57,6 +75,7 @@ pub fn prepare_and_launch_for_test(
     test_game_args: &[&str],
 ) -> Result<Child, String> {
     prepare_and_launch_inner(config, instance, account, None, hw, status, test_game_args)
+        .map(|info| info.child)
 }
 
 fn prepare_and_launch_inner(
@@ -67,7 +86,7 @@ fn prepare_and_launch_inner(
     hw: &HardwareInfo,
     status: &Arc<Mutex<String>>,
     test_game_args: &[&str],
-) -> Result<Child, String> {
+) -> Result<LaunchedProcessInfo, String> {
     let client = build_http_client(120)?;
 
     let shared_dir = config.shared_dir();
@@ -76,16 +95,41 @@ fn prepare_and_launch_inner(
     let vanilla = ensure_vanilla_version(&client, &shared_dir, &instance.mc_version, status)?;
 
     let json_java = vanilla.version_info.java_version.as_ref().map(|j| j.major_version);
-    let java_major = recommended_java_major(&instance.mc_version, json_java);
+    let required_java_major = recommended_java_major(&instance.mc_version, json_java);
     let java_override = if !instance.java_path.trim().is_empty() {
         instance.java_path.clone()
     } else {
         config.custom_java_path.clone()
     };
-    let java_exe = ensure_java_runtime(&client, &config.runtimes_dir(), java_major, &java_override, status)?;
+    let java_exe = ensure_java_runtime(&client, &config.runtimes_dir(), required_java_major, &java_override, status)?;
+    let (actual_java_major, java_banner) = verify_java_executable(&java_exe)?;
+    if actual_java_major < required_java_major {
+        return Err(format!(
+            "Java thực tế ({}) là Java {}, không đáp ứng yêu cầu tối thiểu Java {} của MC {}.",
+            java_exe.display(),
+            actual_java_major,
+            required_java_major,
+            instance.mc_version
+        ));
+    }
+    let java_major = actual_java_major;
     ensure_high_perf_gpu(&java_exe);
 
-    let diag = crate::diagnostics::run_pre_launch_checks(config, instance, java_major, &java_exe, status)?;
+    let mut diag = crate::diagnostics::run_pre_launch_checks(config, instance, java_major, &java_exe, status)?;
+    if !diag.broken_libraries.is_empty() {
+        let mut quarantined_any = false;
+        for broken in &diag.broken_libraries {
+            match crate::diagnostics::quarantine_stale_broken_library(broken) {
+                Ok(true) => quarantined_any = true,
+                Ok(false) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if quarantined_any {
+            let _ = ensure_vanilla_version(&client, &shared_dir, &instance.mc_version, status)?;
+            diag = crate::diagnostics::run_pre_launch_checks(config, instance, java_major, &java_exe, status)?;
+        }
+    }
     if let Some(first_warn) = diag.warnings.first() {
         if let Ok(mut s) = status.lock() {
             *s = format!("⚠ {}", first_warn);
@@ -121,6 +165,7 @@ fn prepare_and_launch_inner(
                 &shared_dir,
                 &instance.mc_version,
                 instance.loader,
+                instance.loader_version.as_deref(),
                 status,
             )?;
             for (ga, jar) in spec.jars {
@@ -144,41 +189,84 @@ fn prepare_and_launch_inner(
         seen.insert(ga.clone());
         classpath.push(jar.clone());
     }
-    if !main_class.contains("bootstraplauncher") && !main_class.contains("modlauncher") {
+    if !main_class.contains("bootstraplauncher")
+        && !main_class.contains("modlauncher")
+        && !main_class.contains("fml.startup")
+    {
         classpath.push(vanilla.client_jar.clone());
     }
 
     prepare_game_dir(&game_dir)?;
-    if has_distant_horizons_mod(&game_dir) {
-        let _ = ensure_distant_horizons_render_distance(&game_dir);
-    }
-    if instance.loader == ModLoader::Fabric {
-        if has_mod(&game_dir, "bobby") {
-            patch_bobby(&game_dir, instance.lod_render_distance);
-        }
-        if has_mod(&game_dir, "distanthorizons") {
-            patch_distant_horizons(&game_dir, instance.lod_render_distance);
-        }
-        if !account.offline_skin.trim().is_empty() {
-            let skin_p = Path::new(account.offline_skin.trim());
-            if skin_p.exists() {
-                if !has_mod(&game_dir, "customskinloader") {
-                    let _ = install_project(
-                        &client,
-                        ContentKind::Mod,
-                        "customskinloader",
-                        &instance.mc_version,
-                        &game_dir,
-                        status,
-                    );
+    let loader_slug = match instance.loader {
+        ModLoader::Fabric => Some("fabric"),
+        ModLoader::NeoForge => Some("neoforge"),
+        ModLoader::Forge => Some("forge"),
+        ModLoader::Vanilla => None,
+    };
+    if account.javaagent_arg.is_some() {
+        // Ely.by account: ensure CustomSkinLoader alongside authlib-injector so skins
+        // also render properly on offline-mode / cracked servers (e.g. online-mode=false).
+        if let Some(slug) = loader_slug {
+            if !has_mod(&game_dir, "customskinloader") {
+                if let Err(e) = install_project_for_loader(
+                    &client,
+                    ContentKind::Mod,
+                    "customskinloader",
+                    &instance.mc_version,
+                    slug,
+                    &game_dir,
+                    status,
+                ) {
+                    if let Ok(mut s) = status.lock() {
+                        *s = format!("⚠ Bỏ qua cài CustomSkinLoader: {}", e);
+                    }
                 }
-                let _ = apply_offline_skin(&game_dir, &account.username, skin_p);
+            }
+            let cached_skin = (!account.offline_skin.trim().is_empty())
+                .then(|| Path::new(account.offline_skin.trim()));
+            if let Err(e) = configure_elyby_skin_loader(&game_dir, &account.username, cached_skin) {
+                if let Ok(mut s) = status.lock() {
+                    *s = format!("⚠ Không cấu hình được CustomSkinLoader Ely.by: {}", e);
+                }
+            }
+        }
+    } else if instance.loader == ModLoader::Fabric && !account.offline_skin.trim().is_empty() {
+        let skin_p = Path::new(account.offline_skin.trim());
+        if skin_p.exists() {
+            if !has_mod(&game_dir, "customskinloader") {
+                if let Err(e) = install_project_for_loader(
+                    &client,
+                    ContentKind::Mod,
+                    "customskinloader",
+                    &instance.mc_version,
+                    "fabric",
+                    &game_dir,
+                    status,
+                ) {
+                    if let Ok(mut s) = status.lock() {
+                        *s = format!("⚠ Bỏ qua cài CustomSkinLoader: {}", e);
+                    }
+                }
+            }
+            if let Err(e) = apply_offline_skin(&game_dir, &account.username, skin_p) {
+                if let Ok(mut s) = status.lock() {
+                    *s = format!("⚠ Không áp dụng được skin offline: {}", e);
+                }
             }
         }
     }
 
-    let libs_abs = crate::modloader::abs_libraries_dir(&shared_dir);
-    let mut args = build_jvm_args_for_dir(instance, &game_dir, java_major, &vanilla.natives_dir, hw);
+    for jar in &classpath {
+        if !jar.is_file() {
+            return Err(format!("Thiếu file thư viện classpath: {}", jar.display()));
+        }
+    }
+
+    let libs_abs = crate::java::to_ascii_safe_windows_path(&crate::modloader::abs_libraries_dir(&shared_dir));
+    let natives_safe = crate::java::to_ascii_safe_windows_path(&vanilla.natives_dir);
+    let game_dir_safe = crate::java::to_ascii_safe_windows_path(&game_dir);
+    let assets_dir_safe = crate::java::to_ascii_safe_windows_path(&vanilla.assets_dir);
+    let mut args = build_jvm_args(instance, java_major, &natives_safe, hw);
     args.extend(extra_jvm_args);
     if !args.iter().any(|a| a.starts_with("-DlibraryDirectory=")) {
         args.push(format!("-DlibraryDirectory={}", libs_abs.to_string_lossy()));
@@ -191,7 +279,7 @@ fn prepare_and_launch_inner(
     args.push(
         classpath
             .iter()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| crate::java::to_ascii_safe_windows_path(p).to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join(cp_sep),
     );
@@ -202,9 +290,9 @@ fn prepare_and_launch_inner(
         "--version".into(),
         instance.mc_version.clone(),
         "--gameDir".into(),
-        game_dir.to_string_lossy().to_string(),
+        game_dir_safe.to_string_lossy().to_string(),
         "--assetsDir".into(),
-        vanilla.assets_dir.to_string_lossy().to_string(),
+        assets_dir_safe.to_string_lossy().to_string(),
         "--assetIndex".into(),
         vanilla.asset_index_id.clone(),
         "--uuid".into(),
@@ -214,7 +302,7 @@ fn prepare_and_launch_inner(
         "--userType".into(),
         account.user_type.clone(),
         "--versionType".into(),
-        "VN Launcher by Vanh".into(),
+        crate::branding::launch_client_brand(),
     ]);
     args.extend(extra_game_args);
     args.extend(test_game_args.iter().map(|s| (*s).to_string()));
@@ -244,12 +332,31 @@ fn prepare_and_launch_inner(
         }
     }
 
+    let masked_jvm_only = crate::log_analyzer::redact_sensitive_text(
+        &args
+            .iter()
+            .take_while(|a| *a != "-cp")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let masked_cmd_summary = format!(
+        "Java: {} ({}) [{}] | RAM: {}MB | WorkDir: {} | ClasspathJars: {} | JVM: {}",
+        java_exe.display(),
+        java_banner,
+        std::env::consts::ARCH,
+        instance.ram_mb,
+        game_dir.display(),
+        classpath.len(),
+        masked_jvm_only
+    );
+
     if let Ok(mut s) = status.lock() {
         *s = format!("Đang mở Minecraft {}...", instance.mc_version);
     }
 
     let mut cmd = Command::new(&java_exe);
-    cmd.current_dir(&game_dir)
+    cmd.current_dir(&game_dir_safe)
         .args(&args)
         .env("__GL_THREADED_OPTIMIZATIONS", "0")
         .stdin(Stdio::null())
@@ -262,6 +369,14 @@ fn prepare_and_launch_inner(
         const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
         cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS); // no black console + smooth CPU priority
     }
-    cmd.spawn()
-        .map_err(|e| format!("Không chạy được Java ({}): {}", java_exe.display(), e))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được Java ({}): {}", java_exe.display(), e))?;
+    Ok(LaunchedProcessInfo {
+        child,
+        java_exe,
+        java_banner,
+        java_major,
+        masked_cmd_summary,
+    })
 }

@@ -1,45 +1,175 @@
 pub mod accounts;
 pub mod content;
 pub mod dialogs;
+pub mod icons;
 pub mod optimizer_ui;
 pub mod settings_logs;
 pub mod worlds_servers;
 
 use crate::auth::Account;
+use crate::config::ThemeMode;
 use eframe::egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, IconData, Pos2,
     RichText, Rounding, Stroke, Vec2,
 };
+use std::cell::Cell;
 use std::fs;
+use std::sync::OnceLock;
 
-// ---------- White & green palette ----------
-pub const GREEN: Color32 = Color32::from_rgb(22, 163, 74); // #16A34A
-pub const GREEN_DARK: Color32 = Color32::from_rgb(21, 128, 61); // #15803D
-pub const GREEN_DEEP: Color32 = Color32::from_rgb(20, 83, 45); // #14532D
-pub const GREEN_BRIGHT: Color32 = Color32::from_rgb(74, 222, 128); // #4ADE80
-pub const GREEN_SOFT: Color32 = Color32::from_rgb(220, 252, 231); // #DCFCE7
-pub const GREEN_MIST: Color32 = Color32::from_rgb(240, 253, 244); // #F0FDF4
-pub const BG: Color32 = Color32::from_rgb(244, 250, 246);
-pub const WHITE: Color32 = Color32::WHITE;
-pub const BORDER: Color32 = Color32::from_rgb(209, 231, 219);
-pub const TEXT: Color32 = Color32::from_rgb(17, 38, 29);
-pub const MUTED: Color32 = Color32::from_rgb(91, 112, 101);
-pub const RED: Color32 = Color32::from_rgb(220, 38, 38);
-pub const RED_SOFT: Color32 = Color32::from_rgb(254, 226, 226);
-pub const AMBER_SOFT: Color32 = Color32::from_rgb(254, 243, 199);
-pub const AMBER_TEXT: Color32 = Color32::from_rgb(146, 64, 14);
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub is_dark: bool,
+    pub green: Color32,
+    pub green_disabled: Color32,
+    pub green_dark: Color32,
+    pub green_deep: Color32,
+    pub green_bright: Color32,
+    pub green_soft: Color32,
+    pub green_mist: Color32,
+    pub logo_bg: Color32,
+    pub bg: Color32,
+    pub surface: Color32,
+    pub hero_bg: Color32,
+    pub tile_bg: Color32,
+    pub tile_hover: Color32,
+    pub on_accent: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub red: Color32,
+    pub red_fill: Color32,
+    pub red_soft: Color32,
+    pub amber_soft: Color32,
+    pub amber_border: Color32,
+    pub amber_text: Color32,
+    pub error_soft: Color32,
+    pub error_border: Color32,
+    pub error_text: Color32,
+    pub shadow_alpha: u8,
+}
+
+pub const LIGHT_PALETTE: Palette = Palette {
+    is_dark: false,
+    green: Color32::from_rgb(22, 163, 74),
+    green_disabled: Color32::from_rgb(134, 179, 151),
+    green_dark: Color32::from_rgb(21, 128, 61),
+    green_deep: Color32::from_rgb(20, 83, 45),
+    green_bright: Color32::from_rgb(34, 197, 94),
+    green_soft: Color32::from_rgb(220, 252, 231),
+    green_mist: Color32::from_rgb(240, 253, 244),
+    logo_bg: Color32::from_rgb(20, 83, 45),
+    bg: Color32::from_rgb(243, 248, 245),
+    surface: Color32::WHITE,
+    hero_bg: Color32::from_rgb(235, 247, 239),
+    tile_bg: Color32::from_rgb(248, 252, 249),
+    tile_hover: Color32::from_rgb(226, 246, 234),
+    on_accent: Color32::WHITE,
+    border: Color32::from_rgb(206, 228, 214),
+    text: Color32::from_rgb(15, 36, 26),
+    muted: Color32::from_rgb(86, 108, 96),
+    red: Color32::from_rgb(220, 38, 38),
+    red_fill: Color32::from_rgb(220, 38, 38),
+    red_soft: Color32::from_rgb(254, 226, 226),
+    amber_soft: Color32::from_rgb(254, 243, 199),
+    amber_border: Color32::from_rgb(230, 165, 30),
+    amber_text: Color32::from_rgb(146, 64, 14),
+    error_soft: Color32::from_rgb(255, 243, 240),
+    error_border: Color32::from_rgb(217, 83, 79),
+    error_text: Color32::from_rgb(170, 45, 45),
+    shadow_alpha: 10,
+};
+
+pub const DARK_PALETTE: Palette = Palette {
+    is_dark: true,
+    green: Color32::from_rgb(24, 165, 75),
+    green_disabled: Color32::from_rgb(46, 74, 58),
+    green_dark: Color32::from_rgb(74, 222, 128),
+    green_deep: Color32::from_rgb(167, 243, 208),
+    green_bright: Color32::from_rgb(50, 234, 92),
+    green_soft: Color32::from_rgb(20, 51, 34),
+    green_mist: Color32::from_rgb(21, 34, 29),
+    logo_bg: Color32::from_rgb(20, 83, 45),
+    bg: Color32::from_rgb(14, 17, 23),
+    surface: Color32::from_rgb(20, 25, 34),
+    hero_bg: Color32::from_rgb(16, 20, 27),
+    tile_bg: Color32::from_rgb(23, 29, 40),
+    tile_hover: Color32::from_rgb(30, 39, 54),
+    on_accent: Color32::WHITE,
+    border: Color32::from_rgb(38, 49, 66),
+    text: Color32::from_rgb(241, 245, 249),
+    muted: Color32::from_rgb(148, 163, 184),
+    red: Color32::from_rgb(248, 113, 113),
+    red_fill: Color32::from_rgb(185, 28, 28),
+    red_soft: Color32::from_rgb(69, 24, 24),
+    amber_soft: Color32::from_rgb(62, 40, 14),
+    amber_border: Color32::from_rgb(217, 155, 38),
+    amber_text: Color32::from_rgb(252, 211, 77),
+    error_soft: Color32::from_rgb(56, 22, 22),
+    error_border: Color32::from_rgb(220, 80, 80),
+    error_text: Color32::from_rgb(254, 180, 180),
+    shadow_alpha: 90,
+};
+
+thread_local! {
+    static ACTIVE_DARK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn pal() -> &'static Palette {
+    let dark = ACTIVE_DARK.with(|c| c.get());
+    if dark {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
+
+fn probe_os_dark_theme() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if text.contains("appsuselighttheme") {
+                return text.contains("0x0");
+            }
+        }
+    }
+    false
+}
+
+pub fn resolve_is_dark(ctx: &egui::Context, mode: ThemeMode) -> bool {
+    static OS_DARK_FALLBACK: OnceLock<bool> = OnceLock::new();
+    match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => ctx
+            .input(|i| i.raw.system_theme.map(|t| matches!(t, egui::Theme::Dark)))
+            .unwrap_or_else(|| *OS_DARK_FALLBACK.get_or_init(probe_os_dark_theme)),
+    }
+}
 
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let p = pal();
     egui::Frame::none()
-        .fill(WHITE)
+        .fill(p.surface)
         .rounding(Rounding::same(14.0))
         .inner_margin(egui::Margin::same(18.0))
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .shadow(egui::epaint::Shadow {
             offset: Vec2::new(0.0, 2.0),
             blur: 8.0,
             spread: 0.0,
-            color: Color32::from_black_alpha(10),
+            color: Color32::from_black_alpha(p.shadow_alpha),
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -49,62 +179,83 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 pub fn title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(17.0).strong().color(TEXT));
+    ui.label(RichText::new(text).size(17.0).strong().color(pal().text));
 }
 
 pub fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.5).color(MUTED));
+    ui.label(RichText::new(text).size(12.5).color(pal().muted));
 }
 
 pub fn btn_primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).strong().color(WHITE))
-        .fill(GREEN)
+    let p = pal();
+    egui::Button::new(RichText::new(text.to_string()).strong().color(p.on_accent))
+        .fill(p.green)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(8.0))
         .min_size(Vec2::new(0.0, 32.0))
 }
 
 pub fn btn_soft(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(GREEN_DARK))
-        .fill(GREEN_SOFT)
+    let p = pal();
+    egui::Button::new(RichText::new(text.to_string()).color(p.green_dark))
+        .fill(p.green_soft)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(8.0))
         .min_size(Vec2::new(0.0, 30.0))
 }
 
 pub fn btn_danger(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(RED))
-        .fill(RED_SOFT)
+    let p = pal();
+    egui::Button::new(RichText::new(text.to_string()).color(p.red))
+        .fill(p.red_soft)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(8.0))
         .min_size(Vec2::new(0.0, 30.0))
 }
 
 pub fn notice(ui: &mut egui::Ui, text: &str) {
+    let p = pal();
     egui::Frame::none()
-        .fill(AMBER_SOFT)
+        .fill(p.amber_soft)
         .rounding(Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).size(12.5).color(AMBER_TEXT));
+            ui.label(RichText::new(text).size(12.5).color(p.amber_text));
         });
 }
 
 pub fn pill(ui: &mut egui::Ui, text: &str) {
+    let p = pal();
     egui::Frame::none()
-        .fill(GREEN_SOFT)
+        .fill(p.green_soft)
         .rounding(Rounding::same(20.0))
         .inner_margin(egui::Margin::symmetric(10.0, 3.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(GREEN_DARK));
+            ui.label(RichText::new(text).size(12.0).color(p.green_dark));
         });
 }
 
+/// Adaptive rounded badge that stays compact for short text and wraps cleanly within `max_width`
+/// for long instance names without clipping.
+pub fn pill_adaptive(ui: &mut egui::Ui, text: &str, max_width: f32) -> egui::Response {
+    let p = pal();
+    egui::Frame::none()
+        .fill(p.green_soft)
+        .rounding(Rounding::same(14.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+        .show(ui, |ui| {
+            ui.set_max_width(max_width.max(120.0));
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.green_dark)).wrap());
+        })
+        .response
+}
+
 pub fn draw_logo(ui: &mut egui::Ui, size: f32) {
+    let p_col = pal();
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(size * 0.26), GREEN_DEEP);
+    p.rect_filled(rect, Rounding::same(size * 0.26), p_col.logo_bg);
     p.rect_stroke(
         rect.shrink(2.5),
         Rounding::same(size * 0.22),
@@ -114,17 +265,17 @@ pub fn draw_logo(ui: &mut egui::Ui, size: f32) {
     p.circle_filled(
         Pos2::new(rect.right() - size * 0.17, rect.top() + size * 0.17),
         r,
-        GREEN_BRIGHT,
+        p_col.green_bright,
     );
     p.circle_filled(
         Pos2::new(rect.left() + size * 0.17, rect.bottom() - size * 0.17),
         r,
-        WHITE,
+        p_col.on_accent,
     );
     let c = rect.center();
     let f = FontId::proportional(size * 0.46);
-    p.text(Pos2::new(c.x - size * 0.14, c.y), Align2::CENTER_CENTER, "V", f.clone(), WHITE);
-    p.text(Pos2::new(c.x + size * 0.15, c.y), Align2::CENTER_CENTER, "N", f, GREEN_BRIGHT);
+    p.text(Pos2::new(c.x - size * 0.14, c.y), Align2::CENTER_CENTER, "V", f.clone(), p_col.on_accent);
+    p.text(Pos2::new(c.x + size * 0.15, c.y), Align2::CENTER_CENTER, "N", f, p_col.green_bright);
 }
 
 pub fn open_path_in_file_manager(path: &std::path::Path) {
@@ -183,60 +334,89 @@ pub fn setup_fonts(ctx: &egui::Context) {
         }
     }
     #[cfg(windows)]
-    if let Ok(bytes) = fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
-        fonts.font_data.insert("vn_bold".into(), FontData::from_owned(bytes));
+    {
+        for (key, path) in [
+            ("vn_emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
+            ("vn_sym", "C:\\Windows\\Fonts\\seguisym.ttf"),
+        ] {
+            if let Ok(bytes) = fs::read(path) {
+                fonts.font_data.insert(key.into(), FontData::from_owned(bytes));
+                for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                    if let Some(f) = fonts.families.get_mut(&fam) {
+                        let pos = f.iter().position(|n| n == "vn").map(|i| i + 1).unwrap_or(0);
+                        f.insert(pos, key.into());
+                    }
+                }
+            }
+        }
+        if let Ok(bytes) = fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
+            fonts.font_data.insert("vn_bold".into(), FontData::from_owned(bytes));
+        }
     }
     ctx.set_fonts(fonts);
 }
 
-pub fn setup_theme(ctx: &egui::Context) {
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let dark = resolve_is_dark(ctx, mode);
+    ACTIVE_DARK.with(|c| c.set(dark));
+    let p = pal();
+    let need_style = ctx.style().visuals.dark_mode != dark || ctx.style().visuals.panel_fill != p.bg;
+    if !need_style {
+        return;
+    }
+
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(14.0, 6.0);
     style.spacing.interact_size.y = 28.0;
     style.spacing.slider_width = 260.0;
 
-    let mut v = egui::Visuals::light();
-    v.panel_fill = BG;
-    v.window_fill = WHITE;
-    v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    v.extreme_bg_color = WHITE;
-    v.faint_bg_color = GREEN_MIST;
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = p.bg;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.extreme_bg_color = if dark { Color32::from_rgb(12, 15, 21) } else { p.surface };
+    v.faint_bg_color = p.green_mist;
     v.override_text_color = None;
-    v.hyperlink_color = GREEN_DARK;
+    v.hyperlink_color = p.green_dark;
 
-    v.widgets.noninteractive.bg_fill = WHITE;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.noninteractive.bg_fill = p.surface;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
 
-    v.widgets.inactive.bg_fill = GREEN_MIST;
-    v.widgets.inactive.weak_bg_fill = GREEN_MIST;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.inactive.bg_fill = p.green_mist;
+    v.widgets.inactive.weak_bg_fill = p.green_mist;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.inactive.rounding = Rounding::same(8.0);
 
-    v.widgets.hovered.bg_fill = GREEN_SOFT;
-    v.widgets.hovered.weak_bg_fill = GREEN_SOFT;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, GREEN);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, GREEN_DEEP);
+    v.widgets.hovered.bg_fill = p.green_soft;
+    v.widgets.hovered.weak_bg_fill = p.green_soft;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.green);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.green_deep);
     v.widgets.hovered.rounding = Rounding::same(8.0);
 
-    v.widgets.active.bg_fill = GREEN_SOFT;
-    v.widgets.active.weak_bg_fill = GREEN_SOFT;
-    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, GREEN_DARK);
-    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, GREEN_DEEP);
+    v.widgets.active.bg_fill = p.green_soft;
+    v.widgets.active.weak_bg_fill = p.green_soft;
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.green_dark);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.green_deep);
     v.widgets.active.rounding = Rounding::same(8.0);
 
-    v.widgets.open.bg_fill = GREEN_SOFT;
-    v.widgets.open.weak_bg_fill = GREEN_SOFT;
-    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.open.bg_fill = p.green_soft;
+    v.widgets.open.weak_bg_fill = p.green_soft;
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
 
-    v.selection.bg_fill = GREEN;
-    v.selection.stroke = Stroke::new(1.0_f32, WHITE);
-    v.popup_shadow.color = Color32::from_black_alpha(25);
-    v.window_shadow.color = Color32::from_black_alpha(35);
+    v.selection.bg_fill = p.green;
+    v.selection.stroke = Stroke::new(1.0_f32, p.on_accent);
+    v.popup_shadow.color = Color32::from_black_alpha(if p.is_dark { 110 } else { 25 });
+    v.window_shadow.color = Color32::from_black_alpha(if p.is_dark { 140 } else { 35 });
     style.visuals = v;
     ctx.set_style(style);
+}
+
+#[allow(dead_code)]
+pub fn setup_theme(ctx: &egui::Context) {
+    apply_theme(ctx, ThemeMode::Light);
 }
 
 /// High-contrast 64x64 "VN" Emerald-Block icon for the window & taskbar
@@ -396,4 +576,68 @@ pub fn ensure_avatar_texture(
     let id = handle.id();
     cache.insert(acc.id.clone(), handle);
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_all_ui_symbols_have_real_glyphs() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        // Run one tiny frame so egui populates the font atlas & font impls
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            let fid = FontId::proportional(14.0);
+            c.fonts(|f| {
+                let unknown_uv = f
+                    .layout_no_wrap("\u{FFFD}".into(), fid.clone(), Color32::WHITE)
+                    .rows
+                    .first()
+                    .and_then(|r| r.glyphs.first())
+                    .map(|g| g.uv_rect);
+                let tofu_uv = f
+                    .layout_no_wrap("\u{25A1}".into(), fid.clone(), Color32::WHITE)
+                    .rows
+                    .first()
+                    .and_then(|r| r.glyphs.first())
+                    .map(|g| g.uv_rect);
+                let notdef_uv = f
+                    .layout_no_wrap("\u{10FFFE}".into(), fid.clone(), Color32::WHITE)
+                    .rows
+                    .first()
+                    .and_then(|r| r.glyphs.first())
+                    .map(|g| g.uv_rect);
+                let symbols = [
+                    "✓", "✕", "⚠", "⚡", "⚙", "★", "↩", "⬇", "🔄", "📂", "📁", "📦",
+                    "🎨", "📌", "🗑", "📋", "💾", "🔍", "🎉", "👁", "↻", "🧵", "☕", "🌐",
+                    "🎮", "💬", "🌄", "⭐", "✨", "⚒", "≥", "📜", "🔒", "🔑", "🚀",
+                ];
+                let mut missing = Vec::new();
+                for sym in symbols {
+                    let g = f.layout_no_wrap(sym.into(), fid.clone(), Color32::WHITE);
+                    let glyph = g.rows.first().and_then(|r| r.glyphs.first());
+                    let bad = match glyph {
+                        None => true,
+                        Some(gl) => {
+                            let uv = Some(gl.uv_rect);
+                            gl.uv_rect.size.x <= 0.0
+                                || gl.uv_rect.size.y <= 0.0
+                                || uv == unknown_uv
+                                || uv == tofu_uv
+                                || uv == notdef_uv
+                        }
+                    };
+                    if bad {
+                        missing.push(sym);
+                    }
+                }
+                assert!(
+                    missing.is_empty(),
+                    "UI symbols still rendering as missing/tofu boxes: {:?}",
+                    missing
+                );
+            });
+        });
+    }
 }
