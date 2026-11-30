@@ -17,7 +17,6 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: VN-Launcher-Windows-x64.exe
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: VN-Launcher-Linux-x64.tar.gz
@@ -45,6 +44,8 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release
+        env:
+          RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Verify Linux ELF compatibility (GLIBC <= 2.39)
@@ -69,17 +70,33 @@ jobs:
               sys.exit(1)
           ' "$BIN"
 
-      - name: Package Windows
-        if: matrix.os == 'windows-latest'
-        run: copy target\${{ matrix.target }}\release\vn-launcher.exe ${{ matrix.artifact }}
-
       - name: Build Windows Setup Wizard
         if: matrix.os == 'windows-latest'
-        shell: cmd
+        shell: powershell
         run: |
-          set TAG=${{ github.ref_name }}
-          if "%TAG%"=="" set TAG=v2.5.2
-          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:vn-launcher.ico /resource:target\${{ matrix.target }}\release\vn-launcher.exe,VNLauncher.exe /out:VN-Launcher-Setup-%TAG%.exe installer_wizard.cs
+          $tag = "${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.6.0" }
+          $relDir = "target\${{ matrix.target }}\release"
+          $dll = Join-Path $relDir "WebView2Loader.dll"
+          if (-not (Test-Path -LiteralPath $dll)) {
+            $found = Get-ChildItem -Path (Join-Path $relDir "build") -Recurse -Filter "WebView2Loader.dll" | Where-Object { $_.DirectoryName -match '[\\/]x64$' } | Select-Object -First 1
+            if ($null -eq $found) { throw "Missing x64 WebView2Loader.dll" }
+            Copy-Item -LiteralPath $found.FullName -Destination $dll -Force
+          }
+          & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:anycpu /target:winexe /win32icon:vn-launcher.ico "/resource:$relDir\vn-launcher.exe,VNLauncher.exe" "/resource:$dll,WebView2Loader.dll" "/out:VN-Launcher-Win-Setup-$tag.exe" installer_wizard.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc.exe failed" }
+
+      - name: Verify Windows CRT and Setup payload parity
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.6.0" }
+          & .\scripts\verify_windows_pe_and_setup.ps1 `
+            -ExePath "target\${{ matrix.target }}\release\vn-launcher.exe" `
+            -WebView2DllPath "target\${{ matrix.target }}\release\WebView2Loader.dll" `
+            -SetupPath "VN-Launcher-Win-Setup-$tag.exe" `
+            -RequireStaticCrt:$true
 
       - name: Package Unix
         if: matrix.os != 'windows-latest'
@@ -91,5 +108,5 @@ jobs:
         with:
           fail_on_unmatched_files: false
           files: |
-            ${{ matrix.artifact }}
-            VN-Launcher-Setup-*.exe
+            VN-Launcher-Win-Setup-*.exe
+            VN-Launcher-*.tar.gz
