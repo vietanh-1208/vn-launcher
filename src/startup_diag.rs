@@ -935,6 +935,8 @@ pub struct RendererAttemptProfile {
     pub force_gl120: bool,
     /// Optional software OpenGL ICD path next to EXE for `GLUTIN_WGL_OPENGL_DLL`
     pub software_gl_dll: Option<PathBuf>,
+    /// Fallback to `eframe::Renderer::Wgpu` (DirectX 11/12/WARP on Windows) when OpenGL 2.0+ is unavailable
+    pub use_wgpu: bool,
 }
 
 /// Checks if a software OpenGL 2.0+ ICD (e.g. Mesa `opengl32sw.dll`) is placed next to the EXE.
@@ -967,6 +969,7 @@ pub fn build_renderer_attempt_plan(exe_dir: &Path) -> Vec<RendererAttemptProfile
             vsync: true,
             force_gl120: false,
             software_gl_dll: None,
+            use_wgpu: false,
         },
         RendererAttemptProfile {
             attempt_index: 2,
@@ -975,19 +978,30 @@ pub fn build_renderer_attempt_plan(exe_dir: &Path) -> Vec<RendererAttemptProfile
             vsync: false,
             force_gl120: true,
             software_gl_dll: None,
+            use_wgpu: false,
         },
     ];
     let sw_dll = find_local_software_gl_dll(exe_dir);
     if sw_dll.is_some() || has_local_egl_dll(exe_dir) {
         plan.push(RendererAttemptProfile {
-            attempt_index: 3,
+            attempt_index: plan.len() + 1,
             label: "local_software_gl",
             hardware_acceleration: Some(false),
             vsync: false,
             force_gl120: true,
             software_gl_dll: sw_dll,
+            use_wgpu: false,
         });
     }
+    plan.push(RendererAttemptProfile {
+        attempt_index: plan.len() + 1,
+        label: "wgpu_dx_fallback",
+        hardware_acceleration: None,
+        vsync: false,
+        force_gl120: false,
+        software_gl_dll: None,
+        use_wgpu: true,
+    });
     plan
 }
 
@@ -1180,16 +1194,20 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let plan_no_sw = build_renderer_attempt_plan(&dir);
-        assert_eq!(plan_no_sw.len(), 2);
+        assert_eq!(plan_no_sw.len(), 3);
         assert_eq!(plan_no_sw[0].label, "default_preferred");
         assert_eq!(plan_no_sw[1].label, "safe_gl120_novsync");
         assert!(plan_no_sw[1].force_gl120);
+        assert_eq!(plan_no_sw[2].label, "wgpu_dx_fallback");
+        assert!(plan_no_sw[2].use_wgpu);
 
         fs::write(dir.join("opengl32sw.dll"), b"stub").unwrap();
         let plan_with_sw = build_renderer_attempt_plan(&dir);
-        assert_eq!(plan_with_sw.len(), 3);
+        assert_eq!(plan_with_sw.len(), 4);
         assert_eq!(plan_with_sw[2].hardware_acceleration, Some(false));
         assert!(plan_with_sw[2].software_gl_dll.is_some());
+        assert_eq!(plan_with_sw[3].label, "wgpu_dx_fallback");
+        assert!(plan_with_sw[3].use_wgpu);
 
         let gl11 = classify_renderer_error("OpenGL: egui_glow requires opengl 2.0+. ");
         assert_eq!(gl11.class, RendererErrorClass::OpenGlTooOldGdiGeneric);

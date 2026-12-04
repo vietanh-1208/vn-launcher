@@ -192,6 +192,8 @@ pub(crate) enum LoginState {
     Done(String),
 }
 
+pub(crate) static RENDERER_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 #[derive(Clone)]
 pub(crate) struct ActiveGameSession {
     pub(crate) session_id: u64,
@@ -4226,17 +4228,26 @@ fn main() -> eframe::Result<()> {
             Some(false) => eframe::HardwareAcceleration::Off,
             None => eframe::HardwareAcceleration::Preferred,
         };
+        RENDERER_FALLBACK_ACTIVE.store(
+            attempt.use_wgpu || attempt.software_gl_dll.is_some(),
+            Ordering::SeqCst,
+        );
         let options = eframe::NativeOptions {
             viewport: viewport.clone(),
+            renderer: if attempt.use_wgpu {
+                eframe::Renderer::Wgpu
+            } else {
+                eframe::Renderer::Glow
+            },
             vsync: attempt.vsync,
             multisampling: 0,
             depth_buffer: 0,
             stencil_buffer: 0,
             hardware_acceleration: hw_accel,
-            shader_version: if attempt.force_gl120 {
-                Some(eframe::egui_glow::ShaderVersion::Gl120)
-            } else {
+            shader_version: if attempt.use_wgpu || !attempt.force_gl120 {
                 None
+            } else {
+                Some(eframe::egui_glow::ShaderVersion::Gl120)
             },
             centered: recovered.centered && recovered.position.is_none(),
             ..Default::default()
