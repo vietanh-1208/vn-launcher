@@ -2269,8 +2269,10 @@ impl App {
         }
         if busy {
             ctx.request_repaint_after(Duration::from_millis(if RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed) { 250 } else { 100 }));
-        } else if running || !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
+        } else if !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
             ctx.request_repaint_after(Duration::from_millis(if RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed) { 1200 } else { 700 }));
+        } else if running && !minimized && self.tab == Tab::Logs {
+            ctx.request_repaint_after(Duration::from_millis(if RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed) { 2000 } else { 1000 }));
         }
 
         // Accounts produced by background threads
@@ -2401,9 +2403,11 @@ impl App {
         if minimized && !self.close_seq.is_closing() {
             if busy || store_poll.any_async_active {
                 ctx.request_repaint_after(Duration::from_millis(450));
-            } else if running || !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
+            } else if !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
                 ctx.request_repaint_after(Duration::from_millis(800));
             }
+            // When the game is running while minimized, avoid periodic UI/WGPU repaints;
+            // the launch thread wakes the UI via ctx.request_repaint() on exit or error.
             return;
         }
 
