@@ -59,6 +59,16 @@ pub(crate) enum Tab {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HomeSection {
+    #[default]
+    Info,
+    Performance,
+    ViewDistance,
+    Advanced,
+    Manage,
+}
+
 impl Tab {
     pub(crate) fn as_key(self) -> u8 {
         self as u8
@@ -299,6 +309,9 @@ pub(crate) struct App {
     pub(crate) applied_ppp: f32,
     pub(crate) hardware: Arc<Mutex<optimizer::HardwareInfo>>,
     pub(crate) avatar_cache: std::collections::HashMap<String, egui::TextureHandle>,
+    home_background: Option<egui::TextureHandle>,
+    home_section: HomeSection,
+    was_game_running: bool,
     pub(crate) pending_mrpack_updates: Arc<Mutex<Vec<(String, String, ModLoader, Option<String>)>>>,
     pub(crate) log_view_mode: log_analyzer::LogViewMode,
     pub(crate) game_logs_inst_id: Arc<Mutex<Option<String>>>,
@@ -507,6 +520,9 @@ impl App {
             applied_ppp: cc.egui_ctx.pixels_per_point(),
             hardware,
             avatar_cache: std::collections::HashMap::new(),
+            home_background: None,
+            home_section: HomeSection::Info,
+            was_game_running: false,
             pending_mrpack_updates: Arc::new(Mutex::new(Vec::new())),
             log_view_mode: log_analyzer::LogViewMode::VietnameseExplained,
             game_logs_inst_id: Arc::new(Mutex::new(None)),
@@ -608,6 +624,9 @@ impl App {
             applied_ppp: 1.0,
             hardware: Arc::new(Mutex::new(optimizer::HardwareInfo::default())),
             avatar_cache: std::collections::HashMap::new(),
+            home_background: None,
+            home_section: HomeSection::Info,
+            was_game_running: false,
             pending_mrpack_updates: Arc::new(Mutex::new(Vec::new())),
             log_view_mode: log_analyzer::LogViewMode::VietnameseExplained,
             game_logs_inst_id: Arc::new(Mutex::new(None)),
@@ -2238,14 +2257,13 @@ impl App {
         self.capture_window_bounds(ctx);
         let busy = self.busy.load(Ordering::SeqCst);
         let running = self.has_running_game();
-        if running && !self.avatar_cache.is_empty() {
-            // Free transient UI texture caches while game is running to keep RAM <30MB
+        if running && !self.was_game_running {
+            // Trim once at game start; repeated clearing would recreate avatars every frame.
             self.avatar_cache.clear();
             self.avatar_cache.shrink_to_fit();
-        }
-        if running && !self.store.icon_textures.is_empty() {
             self.store.clear_gpu_textures();
         }
+        self.was_game_running = running;
         if self.was_busy && !busy {
             self.needs_refresh = true;
             self.cached_mods_flags = None;
@@ -2744,7 +2762,7 @@ impl App {
         let p = pal();
         let screen_w = ctx.screen_rect().width();
         let compact_sidebar = screen_w > 0.0 && screen_w < 920.0;
-        let default_w = if compact_sidebar { 216.0 } else { 256.0 };
+        let default_w = if compact_sidebar { 216.0 } else { 220.0 };
         egui::SidePanel::left("side")
             .resizable(true)
             .default_width(default_w)
@@ -2756,102 +2774,6 @@ impl App {
                     .stroke(Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
-                // 1. Brand header + vertical nav rail (matching mockup emerald pill)
-                egui::TopBottomPanel::top("side_top")
-                    .frame(egui::Frame::none())
-                    .show_separator_line(false)
-                    .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                            icons::draw_grass_block(ui.painter(), logo_r);
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(RichText::new("VN").size(18.5).strong().color(p.text));
-                                    ui.label(
-                                        RichText::new("Launcher")
-                                            .size(18.5)
-                                            .strong()
-                                            .color(if p.is_dark { p.green_bright } else { p.green }),
-                                    );
-                                });
-                                ui.label(
-                                    RichText::new(branding::app_tagline())
-                                        .size(10.0)
-                                        .color(p.muted),
-                                );
-                            });
-                        });
-                        ui.add_space(8.0);
-
-                        let nav_items = [
-                            (Tab::Home, tr("Trang chủ", "Home")),
-                            (Tab::Content, tr("Mod & Gói", "Mods & Packs")),
-                            (Tab::Worlds, tr("Thế giới", "Worlds")),
-                            (Tab::Servers, tr("Máy chủ", "Servers")),
-                            (Tab::Accounts, tr("Tài khoản", "Accounts")),
-                            (Tab::Logs, tr("Nhật ký", "Logs")),
-                            (Tab::Settings, tr("Cài đặt", "Settings")),
-                        ];
-                        let row_w = ui.available_width();
-                        let row_h = 22.0;
-                        let mut nav_clicked: Option<Tab> = None;
-                        for (tab, label) in nav_items {
-                            let sel = self.tab == tab;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(row_w, row_h), egui::Sense::click());
-                            let hovered = resp.hovered();
-                            let bg = if sel {
-                                p.green
-                            } else if hovered {
-                                p.tile_hover
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let fg = if sel { p.on_accent } else { p.text };
-                            ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-                            let icon_rect = Rect::from_min_size(
-                                egui::Pos2::new(rect.left() + 9.0, rect.center().y - 7.0),
-                                Vec2::splat(14.0),
-                            );
-                            icons::draw_nav_icon(ui.painter(), icon_rect, tab, fg);
-                            ui.painter().text(
-                                egui::Pos2::new(rect.left() + 31.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                egui::FontId::proportional(12.0),
-                                fg,
-                            );
-                            if resp.clicked() {
-                                nav_clicked = Some(tab);
-                            }
-                            ui.add_space(1.0);
-                        }
-                        if let Some(tab) = nav_clicked {
-                            self.tab = tab;
-                            if tab == Tab::Content {
-                                self.refresh_installed_now();
-                            }
-                        }
-
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("PHIÊN BẢN GAME", "INSTANCES")).size(10.5).strong().color(p.muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(btn_soft(tr("+ Thêm", "+ Add"))).clicked() {
-                                    self.new_name.clear();
-                                    self.new_install_fps = false;
-                                    self.show_create = true;
-                                }
-                            });
-                        });
-                        ui.add_space(2.0);
-                    });
-
                 // 2. Hard-locked Author, Dev, Discord & GitHub footer pinned at bottom of sidebar
                 egui::TopBottomPanel::bottom("side_footer")
                     .frame(egui::Frame::none().inner_margin(egui::Margin {
@@ -2925,85 +2847,88 @@ impl App {
                         });
                     });
 
-                // 3. Remaining height belongs exclusively to the scrollable instance list
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 2.0)))
+                // 1. Brand header + vertical nav rail (matching mockup emerald pill)
+                egui::TopBottomPanel::top("side_top")
+                    .frame(egui::Frame::none())
+                    .show_separator_line(false)
                     .show_inside(ui, |ui| {
-                        let mut pick: Option<String> = None;
-                        let scroll_reserve = ui.spacing().scroll.bar_width
-                            + ui.spacing().scroll.bar_inner_margin
-                            + ui.spacing().scroll.bar_outer_margin
-                            + 6.0;
-                        egui::ScrollArea::vertical()
-                            .id_salt("inst_list")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add_space(2.0);
-                                let card_w = (ui.available_width() - scroll_reserve).max(120.0);
-                                if self.config.instances.is_empty() {
-                                    hint(ui, tr("Chưa có phiên bản nào. Bấm \"+ Thêm\" để tạo.", "No instances yet. Click \"+ Add\" to create one."));
-                                }
-                                for inst in &self.config.instances {
-                                    let sel = inst.id == self.config.selected_instance_id;
-                                    let mut card_rect = egui::Rect::NOTHING;
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(2.0);
-                                        let frame_resp = egui::Frame::none()
-                                            .fill(if sel { p.green_mist } else { p.surface })
-                                            .rounding(Rounding::same(10.0))
-                                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                                            .stroke(Stroke::new(
-                                                if sel { 1.5_f32 } else { 1.0_f32 },
-                                                if sel { p.green } else { p.border },
-                                            ))
-                                            .show(ui, |ui| {
-                                                ui.set_width(card_w);
-                                                ui.set_max_width(card_w);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&inst.name).size(13.0).strong().color(p.text),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "{}  ·  {}",
-                                                            inst.mc_version,
-                                                            inst.loader.label()
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(if sel { p.green_dark } else { p.muted }),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            })
-                                            .response;
-                                        card_rect = frame_resp.rect;
-                                    });
-                                    let tip = format!(
-                                        "{}\nMinecraft {} · {}",
-                                        inst.name,
-                                        inst.mc_version,
-                                        inst.loader.label()
+                        ui.horizontal(|ui| {
+                            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                            icons::draw_grass_block(ui.painter(), logo_r);
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(RichText::new("VN").size(18.5).strong().color(p.text));
+                                    ui.label(
+                                        RichText::new("Launcher")
+                                            .size(18.5)
+                                            .strong()
+                                            .color(if p.is_dark { p.green_bright } else { p.green }),
                                     );
-                                    let click_resp = ui
-                                        .interact(
-                                            card_rect,
-                                            ui.id().with(("inst_card", &inst.id)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_text(tip);
-                                    if click_resp.clicked() {
-                                        pick = Some(inst.id.clone());
-                                    }
-                                    ui.add_space(5.0);
-                                }
+                                });
+                                ui.label(
+                                    RichText::new(branding::app_tagline())
+                                        .size(10.0)
+                                        .color(p.muted),
+                                );
                             });
-                        if let Some(id) = pick {
-                            self.select_instance(id);
+                        });
+                        ui.add_space(8.0);
+
+                        let nav_items = [
+                            (Tab::Home, tr("Trang chủ", "Home")),
+                            (Tab::Content, tr("Mod & Gói", "Mods & Packs")),
+                            (Tab::Worlds, tr("Thế giới", "Worlds")),
+                            (Tab::Servers, tr("Máy chủ", "Servers")),
+                            (Tab::Accounts, tr("Tài khoản", "Accounts")),
+                            (Tab::Logs, tr("Nhật ký", "Logs")),
+                            (Tab::Settings, tr("Cài đặt", "Settings")),
+                        ];
+                        let row_w = ui.available_width();
+                        let row_h = if ctx.screen_rect().height() < 540.0 { 18.0 } else { 22.0 };
+                        let mut nav_clicked: Option<Tab> = None;
+                        for (tab, label) in nav_items {
+                            let sel = self.tab == tab;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, row_h), egui::Sense::click());
+                            let hovered = resp.hovered();
+                            let bg = if sel {
+                                p.green
+                            } else if hovered {
+                                p.tile_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if sel { p.on_accent } else { p.text };
+                            ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+                            let icon_rect = Rect::from_min_size(
+                                egui::Pos2::new(rect.left() + 9.0, rect.center().y - 7.0),
+                                Vec2::splat(14.0),
+                            );
+                            icons::draw_nav_icon(ui.painter(), icon_rect, tab, fg);
+                            ui.painter().text(
+                                egui::Pos2::new(rect.left() + 31.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(12.0),
+                                fg,
+                            );
+                            if resp.clicked() {
+                                nav_clicked = Some(tab);
+                            }
+                            ui.add_space(1.0);
                         }
+                        if let Some(tab) = nav_clicked {
+                            self.tab = tab;
+                            if tab == Tab::Content {
+                                self.refresh_installed_now();
+                            }
+                        }
+
                     });
+                // Instance cards live on Home; the bottom selector is available from every tab.
             });
     }
 
@@ -3016,223 +2941,132 @@ impl App {
         quick_join_srv: &mut Option<String>,
         target_height: f32,
     ) {
-        let p = pal();
-        let news_snap = self.news.lock().map(|n| n.clone()).unwrap_or_default();
-        let inner_margin = egui::Margin::symmetric(18.0, 16.0);
-        let min_inner_h = (target_height - inner_margin.sum().y).max(240.0);
-        egui::Frame::none()
-            .fill(p.hero_bg)
-            .rounding(Rounding::same(14.0))
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .inner_margin(inner_margin)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(min_inner_h);
-                let stage_w = ui.available_width();
-                let top_left = ui.cursor().min;
-                let canvas_h = min_inner_h.max(260.0);
-                let painter = ui.painter();
-                let block_col = if p.is_dark {
-                    Color32::from_rgba_unmultiplied(34, 197, 94, 44)
-                } else {
-                    Color32::from_rgba_unmultiplied(22, 163, 74, 24)
-                };
-                let block_soft = if p.is_dark {
-                    Color32::from_rgba_unmultiplied(34, 197, 94, 24)
-                } else {
-                    Color32::from_rgba_unmultiplied(22, 163, 74, 14)
-                };
-
-                // Corner pixel moss accents kept strictly inside the stage bounds
-                for (dx, dy, sz, col) in [
-                    (8.0, 6.0, 14.0, block_soft),
-                    (26.0, 14.0, 10.0, block_col),
-                    (stage_w - 28.0, 6.0, 15.0, block_col),
-                    (stage_w - 46.0, 18.0, 10.0, block_soft),
-                    (10.0, (canvas_h - 132.0).max(110.0), 13.0, block_col),
-                    (stage_w - 28.0, (canvas_h - 126.0).max(115.0), 12.0, block_col),
-                ] {
-                    let r = Rect::from_min_size(
-                        egui::Pos2::new(top_left.x + dx.max(0.0), top_left.y + dy),
-                        Vec2::splat(sz),
-                    );
-                    painter.rect_filled(r, Rounding::same(2.0), col);
-                }
-
-                // Subtle Creeper face watermark centered in the open hero middle zone
-                let wm_size = 76.0;
-                let wm_center_y = top_left.y + 132.0 + ((canvas_h - 280.0).max(0.0) * 0.42);
-                let wm_rect = Rect::from_center_size(
-                    egui::Pos2::new(top_left.x + stage_w * 0.5, wm_center_y),
-                    Vec2::splat(wm_size),
-                );
-                icons::draw_creeper_face(
-                    painter,
-                    wm_rect,
-                    if p.is_dark {
-                        Color32::from_rgba_unmultiplied(34, 197, 94, 30)
-                    } else {
-                        Color32::from_rgba_unmultiplied(22, 163, 74, 18)
-                    },
-                );
-
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    // Hero "VN LAUNCHER" wordmark centered via LayoutJob
-                    let mut word_job = egui::text::LayoutJob::default();
-                    let hero_font = egui::FontId::proportional(36.0);
-                    word_job.append(
-                        "VN ",
-                        0.0,
-                        egui::TextFormat {
-                            font_id: hero_font.clone(),
-                            color: p.text,
-                            ..Default::default()
-                        },
-                    );
-                    word_job.append(
-                        "LAUNCHER",
-                        0.0,
-                        egui::TextFormat {
-                            font_id: hero_font,
-                            color: if p.is_dark { p.green_bright } else { p.green },
-                            ..Default::default()
-                        },
-                    );
-                    ui.label(word_job);
-
-                    ui.add_space(6.0);
-                    // Flanking divider lines + rounded subtitle pill matching mockup
-                    let avail_w = ui.available_width();
-                    let sub_text = branding::hero_subtitle();
-                    let pill_w = 248.0_f32.min((avail_w - 40.0).max(160.0));
-                    let side_line = ((avail_w - pill_w - 24.0) * 0.5).max(16.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(((avail_w - (pill_w + side_line * 2.0 + 16.0)) * 0.5).max(0.0));
-                        let (l_rect, _) = ui.allocate_exact_size(Vec2::new(side_line, 24.0), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [
-                                egui::Pos2::new(l_rect.left(), l_rect.center().y),
-                                egui::Pos2::new(l_rect.right(), l_rect.center().y),
-                            ],
-                            Stroke::new(1.0_f32, p.border),
-                        );
-                        egui::Frame::none()
-                            .fill(if p.is_dark { Color32::from_rgb(24, 31, 42) } else { p.surface })
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .rounding(Rounding::same(20.0))
-                            .inner_margin(egui::Margin::symmetric(14.0, 4.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(sub_text)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(p.text),
-                                );
-                            });
-                        let (r_rect, _) = ui.allocate_exact_size(Vec2::new(side_line, 24.0), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [
-                                egui::Pos2::new(r_rect.left(), r_rect.center().y),
-                                egui::Pos2::new(r_rect.right(), r_rect.center().y),
-                            ],
-                            Stroke::new(1.0_f32, p.border),
-                        );
-                    });
-                });
-
-                // Anchor bottom server & empty-instance CTA at the bottom of the stretched Hero stage
-                let remaining_after_top = (top_left.y + min_inner_h - ui.cursor().min.y).max(0.0);
-                let footer_est_h = if inst_opt.is_none() { 136.0 } else { 88.0 };
-                let mid_spacer = (remaining_after_top - footer_est_h).max(16.0);
-                ui.add_space(mid_spacer);
-
-                // Pinned official server & news card inside hero footer
-                egui::Frame::none()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            pill(ui, &tr_fmt("{name} · Ghim cố định", "{name} · Pinned", &[("name", &news_snap.featured_server_name)]));
-                            ui.label(
-                                RichText::new(&news_snap.featured_server_ip)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(p.green_dark),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.hyperlink_to(
-                                    RichText::new("Discord").size(12.0).strong(),
-                                    &news_snap.discord_url,
-                                );
-                                if ui
-                                    .add_enabled(
-                                        !busy && inst_opt.is_some(),
-                                        btn_primary(&tr_fmt("Vào {name}", "Join {name}", &[("name", &news_snap.featured_server_name)])),
-                                    )
-                                    .clicked()
-                                {
-                                    *quick_join_srv = Some(news_snap.featured_server_ip.clone());
-                                }
-                            });
-                        });
-                        ui.add_space(3.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{} — {}", news_snap.title, news_snap.message))
-                                    .size(11.5)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        let news_st = self.news_status.lock().map(|g| g.clone()).unwrap_or(NewsLoadState::Ready);
-                        if let NewsLoadState::Error(err_msg) = news_st {
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(tr_fmt("Chưa tải được tin trực tuyến ({err})", "Failed to load online news ({err})", &[("err", &err_msg)]))
-                                        .size(11.0)
-                                        .color(p.amber_text),
-                                );
-                                if ui.add(btn_soft(tr("Thử lại", "Retry"))).clicked() {
-                                    spawn_news_fetch(
-                                        Arc::clone(&self.news),
-                                        Arc::clone(&self.news_status),
-                                        Some(ui.ctx().clone()),
-                                    );
-                                }
-                            });
-                        }
-                    });
-
-                if inst_opt.is_none() {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let text_w = (ui.available_width() - 190.0).max(140.0);
-                        ui.allocate_ui_with_layout(Vec2::new(text_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_max_width(text_w);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr("Bạn chưa có phiên bản game nào. Tạo một phiên bản để bắt đầu chơi.", "You have no game instances yet. Create one to start playing."))
-                                        .size(12.0)
-                                        .color(p.muted),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(btn_primary(tr("+ Tạo phiên bản mới", "+ Create new instance"))).clicked() {
-                                self.new_name.clear();
-                                self.new_install_fps = false;
-                                self.show_create = true;
-                            }
-                        });
-                    });
+        // Decode once in the background; never delay first paint or window close.
+        static ART: std::sync::OnceLock<std::sync::Mutex<Option<egui::ColorImage>>> = std::sync::OnceLock::new();
+        static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        let art = ART.get_or_init(|| std::sync::Mutex::new(None));
+        STARTED.get_or_init(|| {
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                if let Ok(image) = image::load_from_memory(include_bytes!("assets/home-landscape.png")) {
+                    let image = image.thumbnail(1024, 1024).to_rgba8();
+                    let dimensions = [image.width() as usize, image.height() as usize];
+                    if let Ok(mut result) = art.lock() {
+                        *result = Some(egui::ColorImage::from_rgba_unmultiplied(dimensions, image.as_raw()));
+                    }
+                    ctx.request_repaint();
                 }
             });
+        });
+        if self.home_background.is_none() {
+            if let Ok(result) = art.try_lock() {
+                if let Some(image) = result.as_ref() {
+                    self.home_background = Some(ui.ctx().load_texture("home_landscape", image.clone(), egui::TextureOptions::LINEAR));
+                }
+            }
+        }
+        let hero_height = (target_height - 230.0).clamp(258.0, 320.0);
+        let mut play = false;
+        let mut configure = false;
+        egui::Frame::none().fill(Color32::from_rgb(13, 31, 24))
+            .stroke(Stroke::new(1.0_f32, pal().border)).rounding(Rounding::same(14.0))
+            .inner_margin(egui::Margin::same(20.0)).show(ui, |ui| {
+                let width = ui.available_width();
+                let background = Rect::from_min_size(ui.cursor().min - Vec2::splat(20.0), Vec2::new(width + 40.0, hero_height));
+                if let Some(texture) = &self.home_background {
+                    egui::Image::new((texture.id(), background.size())).rounding(14.0).paint_at(ui, background);
+                }
+                ui.painter().rect_filled(background, Rounding::same(14.0), Color32::from_black_alpha(42));
+                ui.set_min_height(hero_height - 40.0);
+                ui.label(RichText::new("VN LAUNCHER").size(11.0).strong().color(Color32::from_rgb(171,239,193)));
+                ui.add_space(7.0);
+                let title = inst_opt.map(|i| i.name.as_str()).unwrap_or(tr("Bắt đầu chuyến phiêu lưu", "Start your adventure"));
+                ui.add(egui::Label::new(RichText::new(title).size(if width < 420.0 { 25.0 } else { 32.0 }).strong().color(Color32::WHITE)).truncate());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(instance) = inst_opt {
+                        pill(ui, &format!("Minecraft {}", instance.mc_version));
+                        pill(ui, instance.loader.label());
+                    } else {
+                        ui.label(RichText::new(branding::hero_subtitle()).color(Color32::WHITE));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr("Thế giới của bạn. Cách chơi của bạn.", "Your world. Your way to play.")).size(14.0).color(Color32::from_rgb(231,242,234)));
+                ui.add_space(18.0 + hero_height - 258.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = if inst_opt.is_some() { tr("▶  CHƠI NGAY", "▶  PLAY NOW") } else { tr("+ Tạo bản chơi", "+ Create instance") };
+                    play = ui.add_enabled(!busy, btn_primary(label).min_size(Vec2::new(164.0, 43.0))).clicked();
+                    if inst_opt.is_some() {
+                        configure = ui.add(btn_soft(tr("⚙ Cấu hình", "⚙ Configure")).min_size(Vec2::new(112.0,43.0))).clicked();
+                    }
+                });
+            });
+        if play {
+            if inst_opt.is_some() { self.launch(ui.ctx(), None); } else { self.new_name.clear(); self.new_install_fps = false; self.show_create = true; }
+        }
+        if configure {
+            self.home_section = HomeSection::Performance;
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("home_config_focus"), true));
+        }
+        ui.add_space(10.0);
+        let news = self.news.lock().map(|n| n.clone()).unwrap_or_default();
+        egui::Frame::none().fill(pal().surface).rounding(Rounding::same(10.0))
+            .stroke(Stroke::new(1.0_f32,pal().border)).inner_margin(egui::Margin::symmetric(12.0,9.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&news.featured_server_name).strong().color(pal().green_dark));
+                    ui.label(RichText::new(&news.featured_server_ip).small().color(pal().muted));
+                    if ui.add_enabled(!busy && inst_opt.is_some(), btn_soft(tr("Vào máy chủ", "Join server"))).clicked() {
+                        *quick_join_srv = Some(news.featured_server_ip.clone());
+                    }
+                    ui.hyperlink_to("Discord", &news.discord_url);
+                });
+                egui::CollapsingHeader::new(tr("Tin cộng đồng", "Community news")).id_salt("home_news").show(ui, |ui| {
+                    ui.label(RichText::new(&news.title).strong());
+                    hint(ui, &news.message);
+                    let state = self.news_status.lock().map(|s| s.clone()).unwrap_or(NewsLoadState::Ready);
+                    if let NewsLoadState::Error(error) = state {
+                        hint(ui, &tr_fmt("Chưa tải được tin: {err}", "News unavailable: {err}", &[("err", &error)]));
+                    }
+                    if ui.button(tr("Tải lại tin", "Reload news")).clicked() {
+                        spawn_news_fetch(Arc::clone(&self.news), Arc::clone(&self.news_status), Some(ui.ctx().clone()));
+                    }
+                });
+            });
+    }
+
+    fn render_home_instance_picker(&mut self, ui: &mut egui::Ui, busy: bool) -> bool {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Bản chơi của bạn", "Your instances")).size(18.0).strong());
+            if ui.add_enabled(!busy, btn_soft(tr("+ Tạo bản chơi", "+ Create instance"))).clicked() { self.new_name.clear(); self.new_install_fps = false; self.show_create = true; }
+        });
+        ui.add_space(8.0);
+        let mut selected = None;
+        let visible_count = self.config.instances.len().clamp(1, 3) as f32;
+        let card_width = ((ui.available_width() - 8.0 * (visible_count - 1.0)) / visible_count - 24.0).max(156.0);
+        egui::ScrollArea::horizontal().id_salt("home_instance_cards").auto_shrink([false,true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for instance in &self.config.instances {
+                    let chosen = instance.id == self.config.selected_instance_id;
+                    let frame = egui::Frame::none().fill(if chosen { pal().green_soft } else { pal().surface })
+                        .rounding(Rounding::same(10.0)).stroke(Stroke::new(if chosen { 1.5_f32 } else { 1.0_f32 }, if chosen { pal().green } else { pal().border }))
+                        .inner_margin(egui::Margin::same(12.0));
+                    let response = frame.show(ui, |ui| {
+                        ui.set_width(card_width); ui.set_min_height(43.0);
+                        ui.add(egui::Label::new(RichText::new(&instance.name).strong()).truncate());
+                        ui.label(RichText::new(format!("{} · {} · {:.1} GB RAM",instance.mc_version,instance.loader.label(),instance.ram_mb as f32 / 1024.0)).small().color(pal().muted));
+                    }).response;
+                    if ui.interact(response.rect, ui.id().with(("home_instance",&instance.id)), egui::Sense::click()).on_hover_text(&instance.name).clicked() && !busy {
+                        selected = Some(instance.id.clone());
+                    }
+                }
+            });
+        });
+        if let Some(id) = selected { self.select_instance(id); return true; }
+        false
     }
 
     fn render_home_right_panel(
@@ -3310,7 +3144,9 @@ impl App {
 
         ui.add_space(10.0);
 
-        // 2. 2x4 Quick Action Tile Grid (v2.6.1: zero duplicates with left sidebar)
+        ui.label(RichText::new(tr("Truy cập nhanh", "Quick access")).size(15.0).strong());
+        ui.add_space(6.0);
+        // Reflow to four columns when this panel is stacked on a narrow window.
         #[derive(Clone, Copy)]
         enum TileAction {
             Downloads,
@@ -3352,14 +3188,16 @@ impl App {
         ];
 
         let gap = 8.0;
-        let tile_w = ((ui.available_width() - gap) * 0.5).max(96.0);
-        let tile_h = 56.0;
+        let columns = if ui.available_width() >= 560.0 { 4 } else { 2 };
+        let tile_w = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).max(80.0);
+        let tile_h = 66.0;
         let mut triggered: Option<TileAction> = None;
 
-        for row in tiles {
+        let flat_tiles: Vec<_> = tiles.into_iter().flatten().collect();
+        for row in flat_tiles.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for (label, icon, act, highlighted) in row {
+                for &(label, icon, act, highlighted) in row {
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(tile_w, tile_h), egui::Sense::click());
                     let bg = if highlighted {
@@ -3472,7 +3310,12 @@ impl App {
         let gd_opt = inst_snapshot_opt.as_ref().map(|i| self.game_dir(&i.id));
         let home_total_chunks = if inst_snapshot_opt.is_some() { 6 } else { 1 };
 
+        let mut instance_changed = false;
         self.paint_motion_chunk(ui, 0, home_total_chunks, |app, ui| {
+            let welcome_name = app.accounts.active().map(|a| a.username.as_str()).unwrap_or("Minecraft");
+            ui.label(RichText::new(tr_fmt("Chào mừng trở lại, {name}", "Welcome back, {name}", &[("name",welcome_name)])).size(if ui.available_width() < 550.0 { 21.0 } else { 27.0 }).strong());
+            hint(ui, &branding::hero_subtitle());
+            ui.add_space(14.0);
             // Live download / installation banner on Home tab
             if busy {
                 let p = pal();
@@ -3533,8 +3376,8 @@ impl App {
             let target_hero_h = ctx
                 .data(|d| d.get_temp::<f32>(hero_match_id))
                 .unwrap_or(348.0);
-            if total_w >= 640.0 {
-                let right_w = 256.0_f32.min(total_w * 0.36);
+            if total_w >= 760.0 {
+                let right_w = 268.0_f32.min(total_w * 0.29);
                 let gap = 14.0;
                 let left_w = (total_w - right_w - gap).max(280.0);
                 ui.horizontal_top(|ui| {
@@ -3547,6 +3390,8 @@ impl App {
                             &mut quick_join_srv,
                             target_hero_h,
                         );
+                        ui.add_space(12.0);
+                        instance_changed = app.render_home_instance_picker(ui, busy);
                     });
                     ui.add_space(gap);
                     let right_resp = ui.allocate_ui_with_layout(Vec2::new(right_w, 10.0), Layout::top_down(Align::LEFT), |ui| {
@@ -3567,10 +3412,13 @@ impl App {
                 );
                 ui.add_space(12.0);
                 app.render_home_right_panel(ui, ctx, gd_opt.as_ref(), &mut open);
+                ui.add_space(12.0);
+                instance_changed = app.render_home_instance_picker(ui, busy);
             }
         });
         ui.add_space(12.0);
 
+        if instance_changed { return; }
         let Some(inst_snapshot) = inst_snapshot_opt else {
             if let Some(p) = open {
                 self.open_folder(p);
@@ -3604,36 +3452,17 @@ impl App {
         let home_elig = self.optimize_eligibility(&inst_snapshot);
         let can_undo_home = optimize_pack::can_undo_optimize(&gd);
         let show_snap_before = self.config.show_snapshots;
-        let mut show_snap = show_snap_before;
+        let show_snap = show_snap_before;
 
         self.paint_motion_chunk(ui, 1, home_total_chunks, |app, ui| {
             app.render_optimize_feedback_ui(ui, &inst_snapshot, busy);
 
-            // Selected instance quick summary & folder pills
+            // Selected-instance folders remain accessible without repeating the hero title.
             card(ui, |ui| {
-                let p = pal();
-                ui.horizontal(|ui| {
-                    draw_logo(ui, 44.0);
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&inst_snapshot.name).size(19.0).strong().color(p.text)).wrap());
-                        ui.horizontal_wrapped(|ui| {
-                            pill(ui, &format!("Minecraft {}", inst_snapshot.mc_version));
-                            pill(ui, inst_snapshot.loader.label());
-                            if has_sodium {
-                                pill(ui, "Sodium Ultra FPS");
-                            }
-                            if has_bobby {
-                                pill(ui, &tr_fmt("Bobby · Mở khoá {chunks} đoạn", "Bobby · Unlocked {chunks} chunks", &[("chunks", &inst_snapshot.lod_render_distance.to_string())]));
-                            }
-                            if has_dh {
-                                pill(ui, &tr_fmt("Distant Horizons · {chunks} chunk", "Distant Horizons · {chunks} chunks", &[("chunks", &inst_snapshot.lod_render_distance.to_string())]));
-                            }
-                        });
-                    });
-                });
-                ui.add_space(10.0);
+                let columns = if ui.available_width() >= 900.0 { 6.0 } else if ui.available_width() >= 600.0 { 3.0 } else { 2.0 };
+                let button_width = ((ui.available_width() - (columns - 1.0) * 8.0) / columns).floor();
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     for (label, sub) in [
                         (tr("Thư mục game", "Game folder"), ""),
                         ("Mods", "mods"),
@@ -3642,7 +3471,7 @@ impl App {
                         (tr("Thế giới", "Worlds"), "saves"),
                         (tr("Ảnh chụp", "Screenshots"), "screenshots"),
                     ] {
-                        if ui.add(btn_soft(label)).clicked() {
+                        if ui.add(btn_soft(label).min_size(Vec2::new(button_width, 32.0))).clicked() {
                             open = Some(if sub.is_empty() { gd.clone() } else { gd.join(sub) });
                         }
                     }
@@ -3655,6 +3484,24 @@ impl App {
             return;
         }
 
+        let section_response = ui.horizontal_wrapped(|ui| {
+            for (section, vi, en) in [
+                (HomeSection::Info,"Thông tin","Info"),
+                (HomeSection::Performance,"Hiệu năng","Performance"),
+                (HomeSection::ViewDistance,"Tầm nhìn xa","View distance"),
+                (HomeSection::Advanced,"Nâng cao","Advanced"),
+                (HomeSection::Manage,"Quản lý","Manage"),
+            ] {
+                if ui.selectable_label(self.home_section == section, RichText::new(tr(vi,en)).strong()).clicked() {
+                    self.home_section = section;
+                }
+            }
+        });
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("home_config_focus"))).unwrap_or(false) {
+            section_response.response.scroll_to_me(Some(Align::TOP));
+        }
+        ui.add_space(12.0);
+        if self.home_section == HomeSection::Info {
         // General
         self.paint_motion_chunk(ui, 2, home_total_chunks, |app, ui| {
             let _ = (&versions, &show_snap);
@@ -3701,6 +3548,9 @@ impl App {
         });
         ui.add_space(14.0);
 
+        }
+
+        if self.home_section == HomeSection::Performance {
         // Performance
         self.paint_motion_chunk(ui, 3, home_total_chunks, |app, ui| {
             if let Some(inst) = app.config.instances.iter_mut().find(|i| i.id == id) {
@@ -3731,6 +3581,9 @@ impl App {
         });
         ui.add_space(14.0);
 
+        }
+
+        if self.home_section == HomeSection::ViewDistance {
         // View distance / Bobby & DH (NOT auto-installed; explicit opt-in configuration)
         self.paint_motion_chunk(ui, 4, home_total_chunks, |app, ui| {
             if let Some(inst) = app.config.instances.iter_mut().find(|i| i.id == id) {
@@ -3817,17 +3670,21 @@ impl App {
         });
         ui.add_space(14.0);
 
+        }
+
+        if matches!(self.home_section, HomeSection::Advanced | HomeSection::Manage) {
         // Advanced + Danger zone
         self.paint_motion_chunk(ui, 5, home_total_chunks, |app, ui| {
+            let manage = app.home_section == HomeSection::Manage;
             let accounts_snap = app.accounts.accounts.clone();
             let runtimes_dir = app.config.runtimes_dir();
             let shared_dir = app.config.shared_dir();
             let global_java = app.config.custom_java_path.clone();
             if let Some(inst) = app.config.instances.iter_mut().find(|i| i.id == id) {
-                card(ui, |ui| {
+                if !manage { card(ui, |ui| {
                     let p = pal();
                     egui::CollapsingHeader::new(RichText::new(tr("Nâng cao", "Advanced")).size(16.0).strong().color(p.text))
-                        .id_salt("adv")
+                        .id_salt("adv").default_open(true)
                         .show(ui, |ui| {
                             let (eff_java, eff_desc) = crate::java::resolve_instance_java_info(
                                 &runtimes_dir,
@@ -3848,13 +3705,13 @@ impl App {
                             let prev_id = egui::Id::new(("inst_prev_java_path", &inst.id));
                             let prev_java: Option<String> = ui.ctx().data_mut(|d| d.get_temp(prev_id));
                             let mut next_prev_java: Option<String> = None;
-                            egui::Grid::new("adv_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                            ui.vertical(|ui| {
                                 ui.label(RichText::new(tr("Java riêng (tuỳ chọn)", "Custom Java (optional)")).color(p.muted));
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         let before_edit = inst.java_path.clone();
                                         if ui
-                                            .add(egui::TextEdit::singleline(&mut inst.java_path).desired_width(280.0).hint_text(tr("Để trống = tự động chọn Java theo MC", "Leave blank = auto-select Java by MC")))
+                                            .add(egui::TextEdit::singleline(&mut inst.java_path).desired_width(ui.available_width().min(280.0)).hint_text(tr("Để trống = tự động chọn Java theo MC", "Leave blank = auto-select Java by MC")))
                                             .changed()
                                         {
                                             if before_edit != inst.java_path {
@@ -3910,25 +3767,25 @@ impl App {
                                         ),
                                     );
                                 });
-                                ui.end_row();
+                                ui.add_space(9.0);
                                 ui.label(RichText::new(tr("Tham số JVM thêm", "Extra JVM Args")).color(p.muted));
-                                if ui.add(egui::TextEdit::singleline(&mut inst.custom_jvm_args).desired_width(380.0)).changed() {
+                                if ui.add(egui::TextEdit::singleline(&mut inst.custom_jvm_args).desired_width(ui.available_width().min(380.0))).changed() {
                                     save = true;
                                 }
-                                ui.end_row();
+                                ui.add_space(9.0);
                                 ui.label(RichText::new(tr("Tự vào server khi mở", "Auto-join server")).color(p.muted));
                                 if ui
-                                    .add(egui::TextEdit::singleline(&mut inst.quick_join_server).desired_width(260.0).hint_text(tr("vd: play.server.vn", "e.g. play.server.vn")))
+                                    .add(egui::TextEdit::singleline(&mut inst.quick_join_server).desired_width(ui.available_width().min(260.0)).hint_text(tr("vd: play.server.vn", "e.g. play.server.vn")))
                                     .changed()
                                 {
                                     save = true;
                                 }
-                                ui.end_row();
+                                ui.add_space(9.0);
                                 ui.label(RichText::new(tr("Bộ dọn bộ nhớ", "Garbage Collector")).color(p.muted));
                                 if ui.checkbox(&mut inst.use_zgc, tr("Dùng ZGC (chỉ nên bật khi máy ≥ 16 GB RAM)", "Use ZGC (recommended only with ≥ 16 GB RAM)")).changed() {
                                     save = true;
                                 }
-                                ui.end_row();
+                                ui.add_space(9.0);
                                 ui.label(RichText::new(tr("Tài khoản gắn riêng", "Pinned Account")).color(p.muted));
                                 let bound_label = inst
                                     .bound_account_id
@@ -3938,7 +3795,7 @@ impl App {
                                     .unwrap_or_else(|| tr("Theo tài khoản đang chọn ở thanh chính", "Use account selected on main bar").to_string());
                                 egui::ComboBox::from_id_salt("inst_bound_acc")
                                     .selected_text(bound_label)
-                                    .width(260.0)
+                                    .width(ui.available_width().min(360.0))
                                     .show_ui(ui, |ui| {
                                         if ui
                                             .selectable_label(inst.bound_account_id.is_none(), tr("Theo tài khoản đang chọn ở thanh chính", "Use account selected on main bar"))
@@ -3958,7 +3815,7 @@ impl App {
                                             }
                                         }
                                     });
-                                ui.end_row();
+                                ui.add_space(9.0);
                                 ui.label(RichText::new(tr("Chế độ treo máy", "AFK Mode")).color(p.muted));
                                 if ui
                                     .checkbox(&mut inst.afk_mode, tr("AFK siêu nhẹ (UseSerialGC, 15 FPS, tắt tiếng, 2 chunk, không pause khi ẩn)", "Ultra-light AFK (UseSerialGC, 15 FPS, muted, 2 chunks, no pause on lost focus)"))
@@ -3966,7 +3823,7 @@ impl App {
                                 {
                                     save = true;
                                 }
-                                ui.end_row();
+                                ui.add_space(9.0);
                             });
                             if let Some(prev_val) = next_prev_java {
                                 ui.ctx().data_mut(|d| d.insert_temp(prev_id, prev_val));
@@ -3975,8 +3832,9 @@ impl App {
                 });
                 ui.add_space(14.0);
 
+                }
                 // Danger zone
-                card(ui, |ui| {
+                if manage { card(ui, |ui| {
                     let p = pal();
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -3989,9 +3847,11 @@ impl App {
                             }
                         });
                     });
-                });
+                }); }
             }
         });
+
+        }
 
         if show_snap != show_snap_before {
             self.config.show_snapshots = show_snap;
@@ -4962,6 +4822,7 @@ mod tests {
             );
         }
 
+        app.home_section = HomeSection::Performance;
         // 2. Scroll Home tab (hover over CentralPanel then scroll) & click "Cài gói tăng FPS (Chọn Loader)" on Vanilla
         let _ = run_frame(&mut app, vec![Event::PointerMoved(Pos2::new(600.0, 300.0))]);
         let _ = run_frame(
@@ -5072,26 +4933,9 @@ mod tests {
         let close_pos = texts.iter().find(|(t, _, _)| t == "✕ Đóng").unwrap().1;
         texts = click_at(&mut app, close_pos);
 
-        // 6. Scroll sidebar to reveal & click inst_f -> even if inst_v had a stale report, inst_f MUST stay clean!
-        let _ = run_frame(&mut app, vec![Event::PointerMoved(inst_v_rect.center())]);
-        let _ = run_frame(
-            &mut app,
-            vec![
-                Event::PointerMoved(inst_v_rect.center()),
-                Event::MouseWheel {
-                    unit: MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -240.0),
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        for _ in 0..10 {
-            texts = run_frame(&mut app, vec![]);
-        }
-        let inst_f_item = texts.iter().find(|(t, _, _)| t == "UI Fabric 1.21.1").unwrap();
-        assert!(inst_f_item.2.max.y <= footer_pos.min.y, "Scrolled sidebar card must never overlap footer");
-        let inst_f_click = inst_f_item.1;
-        texts = click_at(&mut app, inst_f_click);
+        // 6. Instance switching still isolates reports (selector now lives in the bottom bar/Home).
+        app.select_instance(id_f.clone());
+        texts = run_frame(&mut app, vec![]);
         assert_eq!(app.config.selected_instance_id, id_f);
 
         *app.optimize_report.lock().unwrap() = Some(sample_report());
@@ -5580,6 +5424,7 @@ mod tests {
         assert!(!frg_content_texts.iter().any(|t| t.contains("Fabric API")));
 
         app.tab = Tab::Home;
+        app.home_section = HomeSection::Performance;
         let frg_home_texts = render_texts(&mut app, 0.4);
         assert!(
             frg_home_texts.iter().any(|t| t.contains("Tự động cài mod tối ưu (Chưa hỗ trợ)")),
@@ -5831,137 +5676,32 @@ mod tests {
                     }
                     let label = if mode == ThemeMode::Dark { "empty_dark" } else { "empty_light" };
                     assert_footer_unclipped(&texts, w, h, ppp, label);
-                    assert!(texts.iter().any(|(t, _, _)| t.contains("Chưa có phiên bản nào")));
+                    assert!(!texts.iter().any(|(t, _, r)| (t == "PHIÊN BẢN GAME" || t == "INSTANCES") && r.min.x < 240.0));
                     assert_eq!(ctx.style().visuals.dark_mode, mode == ThemeMode::Dark);
                 }
             }
         }
 
-        // Case B: Few instances (2 cards) — BOTH must be visible at 960x600 and 1120x720 in Dark mode too
+        // Instance names no longer duplicate the Home cards in the navigation rail.
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let ctx = egui::Context::default();
-            apply_theme(&ctx, mode);
-            let i1 = InstanceConfig::new("Minecraft 1.21.11", "1.21.11", ModLoader::Fabric);
-            let i2 = InstanceConfig::new("Minecraft 26.3", "26.3", ModLoader::Fabric);
-            let sel = i1.id.clone();
-            let mut app = make_app(vec![i1, i2], sel);
-            app.config.theme_mode = mode;
-            for &(w, h) in &[(960.0, 600.0), (1120.0, 720.0)] {
-                let mut texts = Vec::new();
-                for _ in 0..3 {
-                    texts = run_at(&ctx, &mut app, w, h, 1.0, vec![]);
+            for count in [2, 15] {
+                let list: Vec<_> = (1..=count).map(|i| InstanceConfig::new(&format!("Instance {i}"), "1.21.11", ModLoader::Fabric)).collect();
+                let selected = list[0].id.clone();
+                let mut app = make_app(list, selected.clone());
+                app.config.theme_mode = mode;
+                for (w, h, dpi) in [(960.0,600.0,1.0),(1120.0,720.0,1.25),(1600.0,900.0,1.5)] {
+                    let mut texts = Vec::new();
+                    for _ in 0..3 { texts = run_at(&ctx, &mut app, w, h, dpi, vec![]); }
+                    assert_footer_unclipped(&texts, w, h, dpi, "clean_navigation");
+                    assert!(!texts.iter().any(|(t,_,r)| t.starts_with("Instance ") && r.min.x < 240.0 && r.min.y < h - 110.0));
+                    assert!(texts.iter().any(|(t,_,_)| t == "Trang chủ"));
                 }
-                let footer_top = assert_footer_unclipped(&texts, w, h, 1.0, "few");
-                let r1 = texts.iter().find(|(t, _, _)| t == "Minecraft 1.21.11").unwrap().2;
-                let r2 = texts.iter().find(|(t, _, _)| t == "Minecraft 26.3").unwrap().2;
-                assert!(r1.max.y < footer_top && r2.max.y < footer_top, "Both cards must fit above footer at {w}x{h}");
+                app.installed = vec![];
+                let next_id = app.config.instances.last().unwrap().id.clone();
+                app.select_instance(next_id.clone());
+                assert_eq!(app.config.selected_instance_id, next_id);
             }
-        }
-
-        // Case C: Many instances (15) + very long name, resize 1120x720 -> 960x600 -> 1600x900, scroll to bottom & switch
-        {
-            let ctx = egui::Context::default();
-            apply_theme(&ctx, ThemeMode::Dark);
-            let mut list = Vec::new();
-            let long_name = "Siêu Phiên Bản Sinh Tồn Kỹ Thuật Rất Dài 1.21.1 Fabric Extreme Edition";
-            list.push(InstanceConfig::new(long_name, "1.21.1", ModLoader::Fabric));
-            for idx in 2..=15 {
-                list.push(InstanceConfig::new(&format!("Instance {}", idx), "1.21.11", ModLoader::Fabric));
-            }
-            let sel = list[0].id.clone();
-            let last_id = list[14].id.clone();
-            let mut app = make_app(list, sel);
-            app.config.theme_mode = ThemeMode::Dark;
-
-            for &(w, h, ppp) in &[
-                (1120.0, 720.0, 1.0),
-                (960.0, 600.0, 1.0),
-                (960.0, 600.0, 1.25),
-                (960.0, 600.0, 1.5),
-                (1600.0, 900.0, 1.0),
-            ] {
-                let mut texts = Vec::new();
-                for _ in 0..3 {
-                    texts = run_at(&ctx, &mut app, w, h, ppp, vec![]);
-                }
-                let footer_top = assert_footer_unclipped(&texts, w, h, ppp, "many");
-                // Long name in sidebar (min.x < 268, min.y < footer_top) must not overflow sidebar right boundary (~268px)
-                let long_rect = texts
-                    .iter()
-                    .find(|(t, _, r)| t.contains("Siêu Phiên Bản") && r.min.x < 268.0 && r.min.y < footer_top)
-                    .expect("Sidebar long instance name (truncated or full) must render")
-                    .2;
-                assert!(long_rect.max.x <= 268.0, "Long instance name overflowed sidebar: max.x={}", long_rect.max.x);
-                assert!(long_rect.max.y < footer_top, "Instance card must stay above footer");
-            }
-
-            // Scroll to bottom at 960x600 and click Instance 15
-            let mut texts = run_at(&ctx, &mut app, 960.0, 600.0, 1.0, vec![]);
-            let hover_pos = texts
-                .iter()
-                .find(|(t, _, r)| t.contains("Siêu Phiên Bản") && r.min.x < 268.0 && r.min.y < 500.0)
-                .unwrap()
-                .1;
-            let _ = run_at(
-                &ctx,
-                &mut app,
-                960.0,
-                600.0,
-                1.0,
-                vec![
-                    Event::PointerMoved(hover_pos),
-                    Event::MouseWheel {
-                        unit: MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -1600.0),
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-            for _ in 0..6 {
-                texts = run_at(&ctx, &mut app, 960.0, 600.0, 1.0, vec![]);
-            }
-            let footer_top = assert_footer_unclipped(&texts, 960.0, 600.0, 1.0, "many_scrolled");
-            let last_item = texts
-                .iter()
-                .find(|(t, _, _)| t == "Instance 15")
-                .expect("Scrolling to bottom of inst_list must reveal Instance 15");
-            assert!(last_item.2.max.y < footer_top, "Scrolled last card must stay strictly above footer");
-            let click_pos = last_item.1;
-            let _ = run_at(&ctx, &mut app, 960.0, 600.0, 1.0, vec![Event::PointerMoved(click_pos)]);
-            let _ = run_at(
-                &ctx,
-                &mut app,
-                960.0,
-                600.0,
-                1.0,
-                vec![
-                    Event::PointerMoved(click_pos),
-                    Event::PointerButton {
-                        pos: click_pos,
-                        button: PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-            let _ = run_at(
-                &ctx,
-                &mut app,
-                960.0,
-                600.0,
-                1.0,
-                vec![
-                    Event::PointerMoved(click_pos),
-                    Event::PointerButton {
-                        pos: click_pos,
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-            assert_eq!(app.config.selected_instance_id, last_id, "Clicking Instance 15 must switch selected instance");
-            assert!(app.installed.is_empty() && app.support_report_preview.is_none(), "Instance switch must clear stale state cleanly");
         }
 
         // Case D: ThemeMode persistence & palette separation checks
@@ -8428,6 +8168,58 @@ mod tests {
     }
 
     #[test]
+    fn test_home_sections_remain_reachable_and_fit_window() {
+        fn texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        for lang in [config::UiLanguage::Vi, config::UiLanguage::En] {
+            for width in [640.0, 960.0, 1400.0] {
+                let mut cfg = LauncherConfig::default();
+                cfg.motion_reduced = true;
+                cfg.ui_language = lang;
+                ui::set_ui_language(lang);
+                cfg.instances = vec![InstanceConfig::new("Survival", "1.21.11", ModLoader::Fabric)];
+                cfg.selected_instance_id = cfg.instances[0].id.clone();
+                let mut app = App::new_for_test(cfg);
+                let ctx = egui::Context::default();
+                ui::setup_fonts(&ctx);
+                for (section, vi, en) in [
+                    (HomeSection::Info, "Thông tin phiên bản", "Instance Info"),
+                    (HomeSection::Performance, "Hiệu năng & Tối ưu phần cứng", "Performance & Hardware Optimization"),
+                    (HomeSection::ViewDistance, "1024", "1024"),
+                    (HomeSection::Advanced, "Tham số JVM thêm", "Extra JVM Args"),
+                    (HomeSection::Manage, "Xoá phiên bản này", "Delete this instance"),
+                ] {
+                    app.home_section = section;
+                    let mut rendered = Vec::new();
+                    for _ in 0..3 {
+                        let out = ctx.run(egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2600.0))),
+                            ..Default::default()
+                        }, |c| {
+                            egui::CentralPanel::default().show(c, |ui| {
+                                app.home_tab(ui, c);
+                                assert!(ui.min_rect().max.x <= width + 1.0, "Home section overflows {width}px");
+                            });
+                        });
+                        rendered.clear();
+                        for clipped in out.shapes { texts(&clipped.shape, &mut rendered); }
+                    }
+                    let expected = if lang == config::UiLanguage::Vi { vi } else { en };
+                    assert!(rendered.iter().any(|t| t.contains(expected)), "Missing section {expected} at {width}px");
+                    if section != HomeSection::Manage {
+                        assert!(!rendered.iter().any(|t| t == "Xoá phiên bản này" || t == "Delete this instance"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_responsive_800x540_bottom_bar_and_sidebar_no_clip() {
         use eframe::egui::{self, Pos2, RawInput, Rect};
 
@@ -8504,7 +8296,7 @@ mod tests {
             let footer_ver = rects
                 .iter()
                 .find(|(t, _)| t.contains("VN Launcher"))
-                .expect("Sidebar footer must render")
+                .unwrap_or_else(|| panic!("[{w}x{h}] Sidebar footer must render: {:?}", rects.iter().map(|r| &r.0).collect::<Vec<_>>()))
                 .1;
             assert!(
                 footer_ver.max.y <= h,
@@ -8776,8 +8568,9 @@ mod tests {
                 "Settings must not leak Vietnamese strings in English mode"
             );
 
-            // Home tab (tall to paint all cards)
+            // Home configuration: select its Performance section in the new dashboard.
             app.tab = Tab::Home;
+            app.home_section = HomeSection::Performance;
             for _ in 0..2 {
                 let mut raw = egui::RawInput::default();
                 raw.screen_rect = Some(screen_tall);

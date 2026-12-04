@@ -1,3 +1,5 @@
+mod avatar;
+pub use avatar::ensure_avatar_texture;
 pub mod accounts;
 pub mod content;
 pub mod dialogs;
@@ -11,17 +13,15 @@ pub mod settings_logs;
 pub mod store;
 pub mod worlds_servers;
 
-use crate::auth::Account;
 use crate::config::{ThemeMode, UiLanguage};
 use eframe::egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, IconData, Pos2,
     RichText, Rounding, Stroke, Vec2,
 };
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 static IS_EN_LANG: AtomicBool = AtomicBool::new(false);
 
@@ -573,113 +573,6 @@ fn default_avatar_pixels() -> [u8; 8 * 8 * 4] {
         }
     }
     pixels
-}
-
-fn decode_skin_avatar_pixels(skin_path: &str) -> Option<[u8; 8 * 8 * 4]> {
-    let rgba = image::open(skin_path).ok()?.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 || w > 2048 || h > 2048 {
-        return None;
-    }
-    let mut pixels = [0u8; 8 * 8 * 4];
-    for y in 0..8u32 {
-        for x in 0..8u32 {
-            let base = if 8 + x < w && 8 + y < h {
-                rgba.get_pixel(8 + x, 8 + y).0
-            } else {
-                [180, 140, 110, 255]
-            };
-            let hat = if 40 + x < w && 8 + y < h {
-                rgba.get_pixel(40 + x, 8 + y).0
-            } else {
-                [0, 0, 0, 0]
-            };
-            let a = hat[3] as f32 / 255.0;
-            let idx = ((y * 8 + x) * 4) as usize;
-            for c in 0..3 {
-                pixels[idx + c] =
-                    ((hat[c] as f32 * a) + (base[c] as f32 * (1.0 - a))).round() as u8;
-            }
-            pixels[idx + 3] = 255;
-        }
-    }
-    Some(pixels)
-}
-
-#[derive(Default)]
-struct AvatarDecodeHub {
-    in_flight: HashSet<String>,
-    completed: HashMap<String, Option<[u8; 8 * 8 * 4]>>,
-}
-
-static AVATAR_DECODE_HUB: OnceLock<Mutex<AvatarDecodeHub>> = OnceLock::new();
-
-pub fn ensure_avatar_texture(
-    cache: &mut std::collections::HashMap<String, egui::TextureHandle>,
-    ctx: &egui::Context,
-    acc: &Account,
-) -> egui::TextureId {
-    let hub = AVATAR_DECODE_HUB.get_or_init(|| Mutex::new(AvatarDecodeHub::default()));
-
-    // Drain any completed background decodes into GPU texture cache on UI thread
-    if let Ok(mut g) = hub.lock() {
-        if let Some(decoded_opt) = g.completed.remove(&acc.id) {
-            let pixels = decoded_opt.unwrap_or_else(default_avatar_pixels);
-            let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
-            let handle =
-                ctx.load_texture(format!("avatar_{}", acc.id), img, egui::TextureOptions::NEAREST);
-            let id = handle.id();
-            cache.insert(acc.id.clone(), handle);
-            return id;
-        }
-    }
-
-    if let Some(tex) = cache.get(&acc.id) {
-        return tex.id();
-    }
-
-    let skin_path = acc.offline_skin.trim().to_string();
-    if !skin_path.is_empty() {
-        let should_spawn = if let Ok(mut g) = hub.lock() {
-            g.in_flight.insert(acc.id.clone())
-        } else {
-            false
-        };
-        if should_spawn {
-            let acc_id = acc.id.clone();
-            let ctx_c = ctx.clone();
-            std::thread::spawn(move || {
-                let decoded = decode_skin_avatar_pixels(&skin_path);
-                let hub = AVATAR_DECODE_HUB.get_or_init(|| Mutex::new(AvatarDecodeHub::default()));
-                if let Ok(mut g) = hub.lock() {
-                    g.in_flight.remove(&acc_id);
-                    g.completed.insert(acc_id, decoded);
-                }
-                ctx_c.request_repaint();
-            });
-        }
-        let fallback_key = format!("__fallback_{}", acc.id);
-        if let Some(tex) = cache.get(&fallback_key) {
-            return tex.id();
-        }
-        let pixels = default_avatar_pixels();
-        let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
-        let handle = ctx.load_texture(
-            format!("avatar_fb_{}", acc.id),
-            img,
-            egui::TextureOptions::NEAREST,
-        );
-        let id = handle.id();
-        cache.insert(fallback_key, handle);
-        return id;
-    }
-
-    let pixels = default_avatar_pixels();
-    let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
-    let handle = ctx.load_texture(format!("avatar_{}", acc.id), img, egui::TextureOptions::NEAREST);
-    let id = handle.id();
-    cache.insert(acc.id.clone(), handle);
-    id
 }
 
 #[cfg(test)]
