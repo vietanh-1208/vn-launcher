@@ -94,15 +94,26 @@ pub fn render_performance_card(
             || gpu_lower.contains("basic display")
             || gpu_lower.contains("gdi generic");
         if show_gpu_warn {
+            let adapter_tag = crate::active_renderer_adapter_label();
+            let msg = if adapter_tag.is_empty() {
+                tr(
+                    "⚠ Cảnh báo đồ họa: Hệ thống đang chạy chế độ dự phòng hoặc chỉ có OpenGL cơ bản. Bạn vẫn dùng được Launcher; lưu ý một số phiên bản Minecraft yêu cầu OpenGL cao hơn có thể không chạy được nếu phần cứng không hỗ trợ.",
+                    "⚠ Graphics notice: Running in fallback mode or basic OpenGL. You can still use the Launcher; note that some Minecraft versions require newer OpenGL and may not run on unsupported hardware.",
+                )
+                .to_string()
+            } else {
+                tr_fmt(
+                    "⚠ Cảnh báo đồ họa: Giao diện đang chạy dự phòng ({adapter}). Bạn vẫn dùng được Launcher; lưu ý Minecraft có yêu cầu OpenGL riêng và có thể không chạy được trên phần cứng quá cũ.",
+                    "⚠ Graphics notice: UI is running in fallback mode ({adapter}). You can still use the Launcher; note that Minecraft has separate OpenGL requirements and may not run on older hardware.",
+                    &[("adapter", &adapter_tag)],
+                )
+            };
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(tr(
-                        "⚠ Cảnh báo đồ họa: Máy đang thiếu driver OpenGL 2.0+ (hoặc chạy chế độ dự phòng). Bạn vẫn dùng được Launcher; nếu khi vào game báo lỗi OpenGL, hãy cập nhật driver Intel/AMD/NVIDIA hoặc bật 3D máy ảo.",
-                        "⚠ Graphics notice: OpenGL 2.0+ driver is missing or running in fallback mode. You can still use the Launcher; if launching the game reports an OpenGL error, update Intel/AMD/NVIDIA drivers or enable VM 3D acceleration.",
-                    ))
-                    .size(11.5)
-                    .color(pal().amber_text),
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(pal().amber_text),
                 )
                 .wrap(),
             );

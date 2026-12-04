@@ -193,6 +193,23 @@ pub(crate) enum LoginState {
 }
 
 pub(crate) static RENDERER_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static RENDERER_SOFTWARE_CPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static RENDERER_ADAPTER_LABEL: std::sync::OnceLock<Mutex<String>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_active_renderer_adapter_label(label: String) {
+    let lock = RENDERER_ADAPTER_LABEL.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        *g = label;
+    }
+}
+
+pub(crate) fn active_renderer_adapter_label() -> String {
+    RENDERER_ADAPTER_LABEL
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
 
 #[derive(Clone)]
 pub(crate) struct ActiveGameSession {
@@ -411,6 +428,16 @@ impl App {
                     }
                 });
             }
+        }
+        if let Some(ref rs) = cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            let is_cpu = info.device_type == eframe::wgpu::DeviceType::Cpu;
+            if is_cpu {
+                RENDERER_SOFTWARE_CPU_ACTIVE.store(true, Ordering::SeqCst);
+            }
+            let summary = format!("{} ({:?}/{:?})", info.name, info.backend, info.device_type);
+            startup_diag::log_event("wgpu_selected_adapter", &summary);
+            set_active_renderer_adapter_label(summary);
         }
         apply_theme(&cc.egui_ctx, config.theme_mode);
         let theme_mode_init = config.theme_mode;
@@ -819,8 +846,9 @@ impl App {
     }
 
     fn sync_tab_motion(&mut self, ctx: &egui::Context) {
-        self.motion
-            .set_reduced_motion(self.config.motion_reduced);
+        self.motion.set_reduced_motion(
+            self.config.motion_reduced || RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed),
+        );
         if self.tab != self.last_motion_tab {
             let now = ctx.input(|i| i.time);
             self.motion.navigate_to_with_volume(
@@ -2240,9 +2268,9 @@ impl App {
             }
         }
         if busy {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(if RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed) { 250 } else { 100 }));
         } else if running || !matches!(*self.login_state.lock().unwrap(), LoginState::Idle) {
-            ctx.request_repaint_after(Duration::from_millis(700));
+            ctx.request_repaint_after(Duration::from_millis(if RENDERER_SOFTWARE_CPU_ACTIVE.load(Ordering::Relaxed) { 1200 } else { 700 }));
         }
 
         // Accounts produced by background threads
@@ -4204,14 +4232,48 @@ fn main() -> eframe::Result<()> {
     }
 
     let attempt_plan = startup_diag::build_renderer_attempt_plan(&exe_dir);
+    let mut failures: Vec<startup_diag::RendererAttemptFailure> = Vec::new();
+    let mut wgpu_probe: Option<startup_diag::WgpuProbeReport> = None;
     let mut last_err: Option<eframe::Error> = None;
+    let is_en_startup = saved_cfg.ui_language == config::UiLanguage::En;
+
     for attempt in attempt_plan {
+        if attempt.use_wgpu && wgpu_probe.is_none() {
+            let probe = startup_diag::probe_wgpu_environment();
+            let ad_desc = if probe.adapters.is_empty() {
+                "none".to_string()
+            } else {
+                probe
+                    .adapters
+                    .iter()
+                    .map(|a| format!("{} [{}/{}/{}]", a.name, a.backend, a.device_type, a.driver))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            startup_diag::log_event(
+                "wgpu_probe",
+                &format!(
+                    "hw={} cpu_sw={} fallback_selected={:?} fallback_device_ok={} probe_err={:?} adapters={}",
+                    probe.has_hardware_adapter,
+                    probe.has_software_cpu_adapter,
+                    probe.selected_fallback_adapter,
+                    probe.fallback_device_ok,
+                    probe.probe_error,
+                    ad_desc
+                ),
+            );
+            wgpu_probe = Some(probe);
+        }
+
         startup_diag::log_event(
             "renderer_attempt",
             &format!(
-                "attempt={} label={} hw_accel={:?} vsync={} force_gl120={} sw_gl_dll={:?}",
+                "attempt={} label={} use_wgpu={} dx12_only={} sw_cpu={} hw_accel={:?} vsync={} force_gl120={} sw_gl_dll={:?}",
                 attempt.attempt_index,
                 attempt.label,
+                attempt.use_wgpu,
+                attempt.wgpu_dx12_only,
+                attempt.is_software_cpu,
                 attempt.hardware_acceleration,
                 attempt.vsync,
                 attempt.force_gl120,
@@ -4223,6 +4285,12 @@ fn main() -> eframe::Result<()> {
         } else {
             std::env::remove_var("GLUTIN_WGL_OPENGL_DLL");
         }
+        if attempt.use_wgpu && attempt.wgpu_dx12_only {
+            std::env::set_var("WGPU_BACKEND", "dx12");
+        } else {
+            std::env::remove_var("WGPU_BACKEND");
+        }
+
         let hw_accel = match attempt.hardware_acceleration {
             Some(true) => eframe::HardwareAcceleration::Required,
             Some(false) => eframe::HardwareAcceleration::Off,
@@ -4232,6 +4300,29 @@ fn main() -> eframe::Result<()> {
             attempt.use_wgpu || attempt.software_gl_dll.is_some(),
             Ordering::SeqCst,
         );
+        RENDERER_SOFTWARE_CPU_ACTIVE.store(attempt.is_software_cpu, Ordering::SeqCst);
+
+        let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+        if attempt.use_wgpu {
+            wgpu_options.supported_backends = if attempt.wgpu_dx12_only {
+                eframe::wgpu::Backends::DX12
+            } else {
+                eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+            };
+            wgpu_options.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+            wgpu_options.device_descriptor = Arc::new(|adapter| {
+                let base_limits = eframe::wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits());
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("vn_launcher_wgpu_device"),
+                    required_features: eframe::wgpu::Features::empty(),
+                    required_limits: base_limits,
+                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+                }
+            });
+        }
+
         let options = eframe::NativeOptions {
             viewport: viewport.clone(),
             renderer: if attempt.use_wgpu {
@@ -4239,6 +4330,8 @@ fn main() -> eframe::Result<()> {
             } else {
                 eframe::Renderer::Glow
             },
+            wgpu_options,
+            run_and_return: true,
             vsync: attempt.vsync,
             multisampling: 0,
             depth_buffer: 0,
@@ -4260,38 +4353,52 @@ fn main() -> eframe::Result<()> {
             Box::new(move |cc| Ok(Box::new(App::new(cc, cfg_for_attempt, report_for_attempt)))),
         ) {
             Ok(()) => {
+                std::env::remove_var("GLUTIN_WGL_OPENGL_DLL");
+                std::env::remove_var("WGPU_BACKEND");
                 startup_diag::log_event("run_native_ok", attempt.label);
                 return Ok(());
             }
             Err(err) => {
+                std::env::remove_var("GLUTIN_WGL_OPENGL_DLL");
+                std::env::remove_var("WGPU_BACKEND");
                 let err_str = err.to_string();
+                let hint = startup_diag::classify_renderer_error(&err_str);
                 startup_diag::log_event(
                     "renderer_attempt_failed",
                     &format!(
-                        "attempt={} label={} err={}",
-                        attempt.attempt_index, attempt.label, err_str
+                        "attempt={} label={} class={:?} err={}",
+                        attempt.attempt_index, attempt.label, hint.class, err_str
                     ),
                 );
+                failures.push(startup_diag::RendererAttemptFailure {
+                    attempt_index: attempt.attempt_index,
+                    label: attempt.label.to_string(),
+                    stage: "run_native".to_string(),
+                    raw_error: err_str,
+                    error_class: hint.class,
+                });
                 last_err = Some(err);
             }
         }
     }
 
     let final_err = last_err.expect("renderer attempt plan must be non-empty");
-    let final_err_str = final_err.to_string();
-    let hint = startup_diag::classify_renderer_error(&final_err_str);
     startup_diag::log_event(
-        "startup_failed",
-        &format!(
-            "class={:?} summary={} detail={}",
-            hint.class, hint.summary_vi, final_err_str
-        ),
+        "startup_failed_all",
+        &format!("attempts_failed={}", failures.len()),
     );
     if !suppress_dialogs {
-        startup_diag::show_startup_error_dialog(
-            "VN Launcher - Không mở được cửa sổ",
-            &final_err_str,
+        let dialog_title = if is_en_startup {
+            "VN Launcher - Unable to open window"
+        } else {
+            "VN Launcher - Không mở được cửa sổ"
+        };
+        startup_diag::show_all_attempts_error_dialog(
+            dialog_title,
+            &failures,
+            wgpu_probe.as_ref(),
             startup_diag::log_path().as_deref(),
+            is_en_startup,
         );
     }
     Err(final_err)

@@ -358,6 +358,8 @@ pub fn should_suppress_dialogs(args: &[String]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RendererErrorClass {
     OpenGlTooOldGdiGeneric,
+    WgpuNoSuitableAdapter,
+    WgpuDeviceOrSurfaceFailed,
     NoGlutinConfig,
     WglOrContextCreationFailed,
     ShaderOrGlProgramFailed,
@@ -370,19 +372,157 @@ pub struct RendererErrorHint {
     pub class: RendererErrorClass,
     pub summary_vi: String,
     pub remediation_vi: String,
+    pub summary_en: String,
+    pub remediation_en: String,
 }
 
-/// Classifies OpenGL / `eframe` / `glutin` / `winit` startup errors into clear Vietnamese guidance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendererAttemptFailure {
+    pub attempt_index: usize,
+    pub label: String,
+    pub stage: String,
+    pub raw_error: String,
+    pub error_class: RendererErrorClass,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WgpuAdapterSummary {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub is_cpu_software: bool,
+    pub driver: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WgpuProbeReport {
+    pub adapters: Vec<WgpuAdapterSummary>,
+    pub has_hardware_adapter: bool,
+    pub has_software_cpu_adapter: bool,
+    pub selected_fallback_adapter: Option<String>,
+    pub fallback_device_ok: bool,
+    pub probe_error: Option<String>,
+}
+
+/// Probes available `wgpu 22.1.0` adapters (`DX12`, `Vulkan`, `GLES`) on the current machine
+/// and tests whether a CPU/WARP fallback adapter + `downlevel_defaults()` device can be created.
+pub fn probe_wgpu_environment() -> WgpuProbeReport {
+    let mut report = WgpuProbeReport::default();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        ..Default::default()
+    });
+    let enumerated = instance.enumerate_adapters(wgpu::Backends::all());
+    for ad in &enumerated {
+        let info = ad.get_info();
+        let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+        if is_cpu {
+            report.has_software_cpu_adapter = true;
+        } else {
+            report.has_hardware_adapter = true;
+        }
+        report.adapters.push(WgpuAdapterSummary {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            is_cpu_software: is_cpu,
+            driver: if info.driver_info.is_empty() {
+                info.driver.clone()
+            } else {
+                format!("{} ({})", info.driver, info.driver_info)
+            },
+        });
+    }
+
+    let fallback_res = pollster_lite_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: true,
+    }));
+    match fallback_res {
+        Some(ad) => {
+            let info = ad.get_info();
+            report.selected_fallback_adapter = Some(format!(
+                "{} [{:?}/{:?}]",
+                info.name, info.backend, info.device_type
+            ));
+            let ad_limits = ad.limits();
+            let req_limits = wgpu::Limits::downlevel_defaults().using_resolution(ad_limits);
+            let dev_res = pollster_lite_block_on(ad.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("vn_launcher_probe_device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: req_limits,
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            ));
+            match dev_res {
+                Ok((_dev, _q)) => report.fallback_device_ok = true,
+                Err(e) => report.probe_error = Some(format!("request_device: {e}")),
+            }
+        }
+        None => {
+            report.probe_error = Some("request_adapter(force_fallback_adapter=true): None".into());
+        }
+    }
+    report
+}
+
+fn pollster_lite_block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::Pin;
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+    fn noop(_: *const ()) {}
+    fn clone(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        match Pin::as_mut(&mut pinned).poll(&mut cx) {
+            std::task::Poll::Ready(v) => return v,
+            std::task::Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+/// Classifies OpenGL / WGPU / `eframe` / `glutin` / `winit` startup errors into clear Vietnamese & English guidance.
 pub fn classify_renderer_error(err_text: &str) -> RendererErrorHint {
     let lower = err_text.to_ascii_lowercase();
-    if lower.contains("requires opengl 2.0")
+    if lower.contains("no suitable adapter") || lower.contains("nosuitableadapterfound") {
+        RendererErrorHint {
+            class: RendererErrorClass::WgpuNoSuitableAdapter,
+            summary_vi: "Không tìm thấy bộ điều hợp đồ họa (WGPU adapter) phù hợp cho DX12, Vulkan hoặc GLES (kể cả chế độ dự phòng).".into(),
+            remediation_vi: "Phần cứng hoặc phiên bản Windows hiện tại có thể không hỗ trợ OpenGL 2.0+ lẫn DX12/WARP. Nếu phần cứng còn được hãng hỗ trợ, hãy kiểm tra driver chính hãng hoặc bật tăng tốc 3D trên máy ảo; lưu ý Minecraft bản mới cũng yêu cầu OpenGL riêng.".into(),
+            summary_en: "No suitable WGPU graphics adapter was found across DX12, Vulkan, or GLES (including fallback mode).".into(),
+            remediation_en: "This hardware or Windows version may lack OpenGL 2.0+ and DX12/WARP support. If your GPU is still vendor-supported, install the official driver or enable 3D acceleration in your VM. Note that modern Minecraft also requires OpenGL support.".into(),
+        }
+    } else if lower.contains("wgpu")
+        && (lower.contains("surface")
+            || lower.contains("request_device")
+            || lower.contains("device")
+            || lower.contains("swap")
+            || lower.contains("nosurfaceformats"))
+    {
+        RendererErrorHint {
+            class: RendererErrorClass::WgpuDeviceOrSurfaceFailed,
+            summary_vi: "Tìm thấy adapter WGPU nhưng không tạo được thiết bị đồ họa (device) hoặc bề mặt hiển thị (surface/present).".into(),
+            remediation_vi: "Đóng các ứng dụng overlay/chặn khung hình đang chạy, kiểm tra cấu hình màn hình/RDP hoặc gửi startup.log để chẩn đoán chi tiết.".into(),
+            summary_en: "A WGPU adapter was found, but creating the graphics device or window surface failed.".into(),
+            remediation_en: "Close conflicting screen overlays, check display/RDP session settings, or attach startup.log for diagnosis.".into(),
+        }
+    } else if lower.contains("requires opengl 2.0")
         || lower.contains("1.1.0")
         || lower.contains("gdi generic")
     {
         RendererErrorHint {
             class: RendererErrorClass::OpenGlTooOldGdiGeneric,
-            summary_vi: "Card đồ họa hiện chỉ hỗ trợ OpenGL 1.1 (Microsoft GDI Generic), không đủ OpenGL 2.0+ để vẽ giao diện.".into(),
-            remediation_vi: "Cập nhật driver card đồ họa (Intel / AMD / NVIDIA), bật tăng tốc 3D nếu đang chạy máy ảo (VMware/VirtualBox), hoặc tránh chạy qua phiên Remote Desktop thiếu OpenGL.".into(),
+            summary_vi: "Hệ thống hiện chỉ báo OpenGL 1.1 (Microsoft GDI Generic), không đủ OpenGL 2.0+ cho backend OpenGL.".into(),
+            remediation_vi: "Nếu card đồ họa còn được hãng hỗ trợ, cài driver chính hãng (Intel/AMD/NVIDIA) hoặc bật tăng tốc 3D nếu dùng máy ảo; tránh mở qua Remote Desktop thiếu OpenGL.".into(),
+            summary_en: "The system only exposes OpenGL 1.1 (Microsoft GDI Generic), below the OpenGL 2.0+ required by the OpenGL backend.".into(),
+            remediation_en: "If your GPU is still supported, install the official Intel/AMD/NVIDIA driver or enable 3D acceleration in your VM; avoid Remote Desktop sessions without OpenGL.".into(),
         }
     } else if lower.contains("noglutinconfigs")
         || lower.contains("choosepixelformat")
@@ -391,8 +531,10 @@ pub fn classify_renderer_error(err_text: &str) -> RendererErrorHint {
     {
         RendererErrorHint {
             class: RendererErrorClass::NoGlutinConfig,
-            summary_vi: "Không tìm thấy cấu hình đồ họa OpenGL phù hợp trên hệ thống.".into(),
-            remediation_vi: "Kiểm tra lại driver GPU hoặc thử chạy lại sau khi khởi động lại máy / cài đặt lại driver màn hình.".into(),
+            summary_vi: "Không tìm thấy cấu hình ngữ cảnh OpenGL (pixel format) phù hợp.".into(),
+            remediation_vi: "Kiểm tra lại cấu hình hiển thị/driver màn hình chính hãng hoặc thử khởi động lại máy.".into(),
+            summary_en: "No suitable OpenGL pixel format configuration was found.".into(),
+            remediation_en: "Check display settings / official GPU driver or restart Windows.".into(),
         }
     } else if lower.contains("wgl")
         || lower.contains("create_context")
@@ -403,7 +545,9 @@ pub fn classify_renderer_error(err_text: &str) -> RendererErrorHint {
         RendererErrorHint {
             class: RendererErrorClass::WglOrContextCreationFailed,
             summary_vi: "Không tạo được ngữ cảnh OpenGL (WGL context) cho cửa sổ launcher.".into(),
-            remediation_vi: "Cập nhật driver GPU, tắt các phần mềm overlay xung đột (RivaTuner/OBS hook cũ), hoặc kiểm tra cài đặt GPU kép (Optimus).".into(),
+            remediation_vi: "Tắt các phần mềm overlay xung đột (RivaTuner/OBS hook cũ) hoặc kiểm tra cài đặt GPU.".into(),
+            summary_en: "Failed to create an OpenGL (WGL) context for the launcher window.".into(),
+            remediation_en: "Disable conflicting overlay hooks or check GPU display settings.".into(),
         }
     } else if lower.contains("shader")
         || lower.contains("compile")
@@ -412,8 +556,10 @@ pub fn classify_renderer_error(err_text: &str) -> RendererErrorHint {
     {
         RendererErrorHint {
             class: RendererErrorClass::ShaderOrGlProgramFailed,
-            summary_vi: "Driver OpenGL gặp lỗi khi biên dịch shader giao diện.".into(),
-            remediation_vi: "Cập nhật driver GPU mới nhất từ hãng sản xuất.".into(),
+            summary_vi: "Trình dựng hình gặp lỗi khi biên dịch shader giao diện.".into(),
+            remediation_vi: "Kiểm tra driver đồ họa chính hãng (nếu còn hỗ trợ) hoặc gửi startup.log để kiểm tra.".into(),
+            summary_en: "The graphics backend failed while compiling UI shaders.".into(),
+            remediation_en: "Check official GPU drivers (if supported) or share startup.log for investigation.".into(),
         }
     } else if lower.contains("eventloop")
         || lower.contains("createwindow")
@@ -424,13 +570,106 @@ pub fn classify_renderer_error(err_text: &str) -> RendererErrorHint {
             class: RendererErrorClass::WindowOrEventLoopFailed,
             summary_vi: "Không khởi tạo được cửa sổ Windows hoặc vòng lặp sự kiện giao diện.".into(),
             remediation_vi: "Đảm bảo phiên Windows Desktop đang hoạt động bình thường và không bị phần mềm bảo mật chặn.".into(),
+            summary_en: "Could not initialize the Windows window or UI event loop.".into(),
+            remediation_en: "Ensure an active Windows desktop session and check that security software is not blocking the app.".into(),
         }
     } else {
         RendererErrorHint {
             class: RendererErrorClass::Other,
-            summary_vi: "Lỗi không xác định khi khởi tạo giao diện đồ họa hoặc cấu hình ứng dụng.".into(),
-            remediation_vi: "Kiểm tra nhật ký startup.log và thử cài đặt lại từ bộ cài VN Launcher mới nhất.".into(),
+            summary_vi: "Không khởi tạo được giao diện đồ họa trên các phương án đã thử.".into(),
+            remediation_vi: "Kiểm tra và gửi tệp startup.log để chẩn đoán chính xác nguyên nhân.".into(),
+            summary_en: "Could not initialize the graphics interface across all attempted backends.".into(),
+            remediation_en: "Inspect or attach startup.log for exact diagnosis.".into(),
         }
+    }
+}
+
+/// Formats a multi-attempt startup failure report in Vietnamese or English, preserving ALL attempt errors
+/// and `wgpu` adapter probe results without guessing unsupported causes.
+pub fn format_all_attempts_error_message(
+    title_hint: &str,
+    failures: &[RendererAttemptFailure],
+    probe: Option<&WgpuProbeReport>,
+    log_path: Option<&Path>,
+    is_en: bool,
+) -> String {
+    let combined_raw = failures
+        .iter()
+        .map(|f| format!("#{} [{}] ({}): {}", f.attempt_index, f.label, f.stage, redact_line(&f.raw_error)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let primary_err = failures.last().map(|f| f.raw_error.as_str()).unwrap_or("");
+    let hint = classify_renderer_error(primary_err);
+    let log_str = log_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "%APPDATA%\\VNLauncher\\logs\\startup.log".to_string());
+
+    let probe_line = if let Some(p) = probe {
+        if p.adapters.is_empty() {
+            if is_en {
+                "WGPU adapters detected: none".to_string()
+            } else {
+                "Adapter WGPU phát hiện được: không có".to_string()
+            }
+        } else {
+            let list = p
+                .adapters
+                .iter()
+                .map(|a| format!("{} ({}/{})", a.name, a.backend, a.device_type))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if is_en {
+                format!("WGPU adapters detected: {list}")
+            } else {
+                format!("Adapter WGPU phát hiện được: {list}")
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let short_attempts = if combined_raw.chars().count() > 520 {
+        let mut s: String = combined_raw.chars().take(517).collect();
+        s.push_str("...");
+        s
+    } else {
+        combined_raw
+    };
+
+    if is_en {
+        format!(
+            "{title}\n\n\
+             Likely cause: {summary}\n\
+             Guidance: {remediation}\n\n\
+             Attempted backends ({count}):\n{attempts}\n\
+             {probe}\n\n\
+             Startup log (attach this file when reporting): {log}\n\
+             Note: If the app exits before writing startup.log (e.g. 0xC0000135 missing WebView2Loader.dll / VC++ Runtime), check Windows Event Viewer -> Windows Logs -> Application (Event ID 1000) or WER.",
+            title = title_hint,
+            summary = hint.summary_en,
+            remediation = hint.remediation_en,
+            count = failures.len(),
+            attempts = short_attempts,
+            probe = probe_line,
+            log = log_str
+        )
+    } else {
+        format!(
+            "{title}\n\n\
+             Nguyên nhân khả dĩ: {summary}\n\
+             Hướng xử lý: {remediation}\n\n\
+             Các phương án đã thử ({count}):\n{attempts}\n\
+             {probe}\n\n\
+             Nhật ký khởi động (gửi tệp này khi cần hỗ trợ): {log}\n\
+             Lưu ý: Nếu launcher tắt ngay trước khi tạo được startup.log (lỗi loader 0xC0000135 thiếu WebView2Loader.dll / VC++ Runtime hoặc crash native), hãy kiểm tra Windows Event Viewer -> Windows Logs -> Application (Event ID 1000) hoặc Windows Error Reporting (WER).",
+            title = title_hint,
+            summary = hint.summary_vi,
+            remediation = hint.remediation_vi,
+            count = failures.len(),
+            attempts = short_attempts,
+            probe = probe_line,
+            log = log_str
+        )
     }
 }
 
@@ -441,32 +680,15 @@ pub fn format_startup_error_message(
     technical_detail: &str,
     log_path: Option<&Path>,
 ) -> String {
-    let clean_detail = redact_line(technical_detail);
-    let short_detail = if clean_detail.chars().count() > 260 {
-        let mut s: String = clean_detail.chars().take(257).collect();
-        s.push_str("...");
-        s
-    } else {
-        clean_detail
-    };
-    let hint = classify_renderer_error(&short_detail);
-    let log_str = log_path
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "%APPDATA%\\VNLauncher\\logs\\startup.log".to_string());
-
-    format!(
-        "{title}\n\n\
-         Nguyên nhân khả dĩ: {summary}\n\
-         Gợi ý khắc phục: {remediation}\n\n\
-         Chi tiết kỹ thuật:\n{detail}\n\n\
-         Nhật ký khởi động: {log}\n\
-         Lưu ý: Nếu launcher tắt ngay trước khi tạo được startup.log (lỗi loader 0xC0000135 thiếu WebView2Loader.dll / VC++ Runtime hoặc crash native), hãy kiểm tra Windows Event Viewer -> Windows Logs -> Application (Event ID 1000) hoặc Windows Error Reporting (WER).",
-        title = title_hint,
-        summary = hint.summary_vi,
-        remediation = hint.remediation_vi,
-        detail = short_detail,
-        log = log_str
-    )
+    let hint = classify_renderer_error(technical_detail);
+    let single = [RendererAttemptFailure {
+        attempt_index: 1,
+        label: "renderer".into(),
+        stage: "init".into(),
+        raw_error: technical_detail.to_string(),
+        error_class: hint.class,
+    }];
+    format_all_attempts_error_message(title_hint, &single, None, log_path, false)
 }
 
 #[cfg(all(windows, not(test)))]
@@ -493,6 +715,21 @@ fn show_win32_message_box(_title: &str, _body: &str) {}
 /// Displays a Vietnamese Win32 `MessageBoxW` error dialog unless suppressed (tests / headless CLI).
 pub fn show_startup_error_dialog(title: &str, technical_detail: &str, log_path: Option<&Path>) {
     let body = format_startup_error_message(title, technical_detail, log_path);
+    log_event("ERROR_DIALOG", &body);
+    if SUPPRESS_DIALOGS.load(Ordering::SeqCst) {
+        return;
+    }
+    show_win32_message_box(title, &body);
+}
+
+pub fn show_all_attempts_error_dialog(
+    title: &str,
+    failures: &[RendererAttemptFailure],
+    probe: Option<&WgpuProbeReport>,
+    log_path: Option<&Path>,
+    is_en: bool,
+) {
+    let body = format_all_attempts_error_message(title, failures, probe, log_path, is_en);
     log_event("ERROR_DIALOG", &body);
     if SUPPRESS_DIALOGS.load(Ordering::SeqCst) {
         return;
@@ -935,8 +1172,12 @@ pub struct RendererAttemptProfile {
     pub force_gl120: bool,
     /// Optional software OpenGL ICD path next to EXE for `GLUTIN_WGL_OPENGL_DLL`
     pub software_gl_dll: Option<PathBuf>,
-    /// Fallback to `eframe::Renderer::Wgpu` (DirectX 11/12/WARP on Windows) when OpenGL 2.0+ is unavailable
+    /// Fallback to `eframe::Renderer::Wgpu` (`dx12`, `vulkan`, or `gles`) when OpenGL 2.0+ is unavailable
     pub use_wgpu: bool,
+    /// Restrict WGPU to DX12 only (targets Windows DX12 / WARP when Vulkan/GL fail)
+    pub wgpu_dx12_only: bool,
+    /// Whether this profile intentionally targets software/CPU rendering
+    pub is_software_cpu: bool,
 }
 
 /// Checks if a software OpenGL 2.0+ ICD (e.g. Mesa `opengl32sw.dll`) is placed next to the EXE.
@@ -970,6 +1211,8 @@ pub fn build_renderer_attempt_plan(exe_dir: &Path) -> Vec<RendererAttemptProfile
             force_gl120: false,
             software_gl_dll: None,
             use_wgpu: false,
+            wgpu_dx12_only: false,
+            is_software_cpu: false,
         },
         RendererAttemptProfile {
             attempt_index: 2,
@@ -979,6 +1222,8 @@ pub fn build_renderer_attempt_plan(exe_dir: &Path) -> Vec<RendererAttemptProfile
             force_gl120: true,
             software_gl_dll: None,
             use_wgpu: false,
+            wgpu_dx12_only: false,
+            is_software_cpu: false,
         },
     ];
     let sw_dll = find_local_software_gl_dll(exe_dir);
@@ -991,16 +1236,31 @@ pub fn build_renderer_attempt_plan(exe_dir: &Path) -> Vec<RendererAttemptProfile
             force_gl120: true,
             software_gl_dll: sw_dll,
             use_wgpu: false,
+            wgpu_dx12_only: false,
+            is_software_cpu: true,
         });
     }
     plan.push(RendererAttemptProfile {
         attempt_index: plan.len() + 1,
-        label: "wgpu_dx_fallback",
+        label: "wgpu_primary_downlevel",
         hardware_acceleration: None,
         vsync: false,
         force_gl120: false,
         software_gl_dll: None,
         use_wgpu: true,
+        wgpu_dx12_only: false,
+        is_software_cpu: false,
+    });
+    plan.push(RendererAttemptProfile {
+        attempt_index: plan.len() + 1,
+        label: "wgpu_dx12_warp",
+        hardware_acceleration: Some(false),
+        vsync: false,
+        force_gl120: false,
+        software_gl_dll: None,
+        use_wgpu: true,
+        wgpu_dx12_only: true,
+        is_software_cpu: true,
     });
     plan
 }
@@ -1194,20 +1454,22 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let plan_no_sw = build_renderer_attempt_plan(&dir);
-        assert_eq!(plan_no_sw.len(), 3);
+        assert_eq!(plan_no_sw.len(), 4);
         assert_eq!(plan_no_sw[0].label, "default_preferred");
         assert_eq!(plan_no_sw[1].label, "safe_gl120_novsync");
         assert!(plan_no_sw[1].force_gl120);
-        assert_eq!(plan_no_sw[2].label, "wgpu_dx_fallback");
-        assert!(plan_no_sw[2].use_wgpu);
+        assert_eq!(plan_no_sw[2].label, "wgpu_primary_downlevel");
+        assert!(plan_no_sw[2].use_wgpu && !plan_no_sw[2].wgpu_dx12_only);
+        assert_eq!(plan_no_sw[3].label, "wgpu_dx12_warp");
+        assert!(plan_no_sw[3].use_wgpu && plan_no_sw[3].wgpu_dx12_only && plan_no_sw[3].is_software_cpu);
 
         fs::write(dir.join("opengl32sw.dll"), b"stub").unwrap();
         let plan_with_sw = build_renderer_attempt_plan(&dir);
-        assert_eq!(plan_with_sw.len(), 4);
+        assert_eq!(plan_with_sw.len(), 5);
         assert_eq!(plan_with_sw[2].hardware_acceleration, Some(false));
         assert!(plan_with_sw[2].software_gl_dll.is_some());
-        assert_eq!(plan_with_sw[3].label, "wgpu_dx_fallback");
-        assert!(plan_with_sw[3].use_wgpu);
+        assert_eq!(plan_with_sw[3].label, "wgpu_primary_downlevel");
+        assert_eq!(plan_with_sw[4].label, "wgpu_dx12_warp");
 
         let gl11 = classify_renderer_error("OpenGL: egui_glow requires opengl 2.0+. ");
         assert_eq!(gl11.class, RendererErrorClass::OpenGlTooOldGdiGeneric);
@@ -1215,9 +1477,43 @@ mod tests {
         let noglutin = classify_renderer_error("NoGlutinConfigs(..., NotFound)");
         assert_eq!(noglutin.class, RendererErrorClass::NoGlutinConfig);
 
+        let no_ad = classify_renderer_error("WGPU error: Failed to create wgpu adapter, no suitable adapter found.");
+        assert_eq!(no_ad.class, RendererErrorClass::WgpuNoSuitableAdapter);
+
+        let dev_fail = classify_renderer_error("WGPU error: request_device failed on surface");
+        assert_eq!(dev_fail.class, RendererErrorClass::WgpuDeviceOrSurfaceFailed);
+
+        let all_fails = vec![
+            RendererAttemptFailure {
+                attempt_index: 1,
+                label: "default_preferred".into(),
+                stage: "init".into(),
+                raw_error: "OpenGL: egui_glow requires opengl 2.0+.".into(),
+                error_class: RendererErrorClass::OpenGlTooOldGdiGeneric,
+            },
+            RendererAttemptFailure {
+                attempt_index: 4,
+                label: "wgpu_dx12_warp".into(),
+                stage: "adapter".into(),
+                raw_error: "WGPU error: Failed to create wgpu adapter, no suitable adapter found.".into(),
+                error_class: RendererErrorClass::WgpuNoSuitableAdapter,
+            },
+        ];
+        let msg_vi = format_all_attempts_error_message("Test", &all_fails, None, None, false);
+        assert!(msg_vi.contains("default_preferred"));
+        assert!(msg_vi.contains("wgpu_dx12_warp"));
+        assert!(msg_vi.contains("no suitable adapter found"));
+        let msg_en = format_all_attempts_error_message("Test", &all_fails, None, None, true);
+        assert!(msg_en.contains("Likely cause:"));
+        assert!(msg_en.contains("Attempted backends (2)"));
+
         let msg = format_startup_error_message("Test", "OpenGL: egui_glow requires opengl 2.0+.", None);
         assert!(msg.contains("Event Viewer"));
         assert!(msg.contains("0xC0000135"));
+
+        // Live Windows WGPU probe check (enumerates real DX12/Vulkan/GLES adapters + tests WARP/fallback device)
+        let probe = probe_wgpu_environment();
+        assert!(!probe.adapters.is_empty(), "Expected at least one WGPU adapter on Windows 11");
 
         assert!(should_suppress_dialogs_for_args(&["vn.exe".into(), "--ms-login".into()], false));
         assert!(!should_suppress_dialogs_for_args(&["vn.exe".into()], false));
