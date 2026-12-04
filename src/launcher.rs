@@ -5,7 +5,7 @@ use crate::modloader::ensure_forge_or_neoforge;
 use crate::modrinth::{has_mod, install_project_for_loader, ContentKind};
 use crate::mojang::{build_http_client, ensure_vanilla_version};
 use crate::optimizer::{
-    apply_offline_skin, build_jvm_args, configure_elyby_skin_loader, ensure_high_perf_gpu,
+    apply_offline_skin, configure_elyby_skin_loader, ensure_high_perf_gpu,
     prepare_game_dir, HardwareInfo,
 };
 use std::collections::HashSet;
@@ -87,10 +87,13 @@ fn prepare_and_launch_inner(
     status: &Arc<Mutex<String>>,
     test_game_args: &[&str],
 ) -> Result<LaunchedProcessInfo, String> {
+    if instance.loader == ModLoader::Fabric {
+        crate::fabric::ensure_fabric_supported_version(&instance.mc_version)?;
+    }
     let client = build_http_client(120)?;
 
-    let shared_dir = config.shared_dir();
-    let game_dir = config.instance_game_dir(&instance.id);
+    let shared_dir = crate::config::LauncherConfig::normalize_data_dir(&config.shared_dir());
+    let game_dir = crate::config::LauncherConfig::normalize_data_dir(&config.instance_game_dir(&instance.id));
 
     let vanilla = ensure_vanilla_version(&client, &shared_dir, &instance.mc_version, status)?;
 
@@ -197,6 +200,9 @@ fn prepare_and_launch_inner(
     }
 
     prepare_game_dir(&game_dir)?;
+    if instance.afk_mode {
+        crate::optimizer::apply_afk_graphics_options(&game_dir)?;
+    }
     let loader_slug = match instance.loader {
         ModLoader::Fabric => Some("fabric"),
         ModLoader::NeoForge => Some("neoforge"),
@@ -256,9 +262,25 @@ fn prepare_and_launch_inner(
         }
     }
 
-    for jar in &classpath {
+    for jar in &mut classpath {
+        if let Ok(abs_jar) = std::path::absolute(&*jar) {
+            *jar = abs_jar;
+        }
         if !jar.is_file() {
             return Err(format!("Thiếu file thư viện classpath: {}", jar.display()));
+        }
+    }
+    if instance.loader == ModLoader::Fabric {
+        let main_entry = format!("{}.class", main_class.replace('.', "/"));
+        if !classpath
+            .iter()
+            .any(|jar| crate::fabric::verify_jar_archive(jar, Some(&main_entry)))
+        {
+            return Err(format!(
+                "Classpath Fabric thiếu lớp khởi động '{}' (kiểm tra thư viện fabric-loader trong {}).",
+                main_class,
+                shared_dir.join("libraries").display()
+            ));
         }
     }
 
@@ -266,7 +288,7 @@ fn prepare_and_launch_inner(
     let natives_safe = crate::java::to_ascii_safe_windows_path(&vanilla.natives_dir);
     let game_dir_safe = crate::java::to_ascii_safe_windows_path(&game_dir);
     let assets_dir_safe = crate::java::to_ascii_safe_windows_path(&vanilla.assets_dir);
-    let mut args = build_jvm_args(instance, java_major, &natives_safe, hw);
+    let mut args = crate::optimizer::build_jvm_args(instance, java_major, &natives_safe, hw);
     args.extend(extra_jvm_args);
     if !args.iter().any(|a| a.starts_with("-DlibraryDirectory=")) {
         args.push(format!("-DlibraryDirectory={}", libs_abs.to_string_lossy()));
@@ -301,13 +323,30 @@ fn prepare_and_launch_inner(
         account.access_token.clone(),
         "--userType".into(),
         account.user_type.clone(),
-        "--versionType".into(),
-        crate::branding::launch_client_brand(),
     ]);
+    if needs_user_properties_arg(
+        &instance.mc_version,
+        vanilla.version_info.minecraft_arguments.as_deref(),
+    ) {
+        args.extend(["--userProperties".into(), "{}".into()]);
+    }
+    if supports_version_type_arg(
+        &instance.mc_version,
+        vanilla.version_info.minecraft_arguments.as_deref(),
+    ) {
+        args.extend([
+            "--versionType".into(),
+            resolve_launch_version_type(vanilla.version_info.version_type.as_deref()),
+        ]);
+    }
     args.extend(extra_game_args);
     args.extend(test_game_args.iter().map(|s| (*s).to_string()));
-    if instance.fullscreen {
+    if instance.fullscreen && !instance.afk_mode {
         args.push("--fullscreen".into());
+    } else if instance.afk_mode {
+        let w = if instance.window_width >= 1280 { 480 } else { instance.window_width.max(480) };
+        let h = if instance.window_height >= 720 { 360 } else { instance.window_height.max(360) };
+        args.extend(["--width".into(), w.to_string(), "--height".into(), h.to_string()]);
     } else {
         args.extend([
             "--width".into(),
@@ -379,4 +418,79 @@ fn prepare_and_launch_inner(
         java_major,
         masked_cmd_summary,
     })
+}
+
+/// Resolves Minecraft's `--versionType` from the original version manifest metadata,
+/// defaulting to `"release"` so vanilla/modded title screens keep Mojang/loader originals without launcher watermarks.
+pub fn resolve_launch_version_type(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "release".to_string())
+}
+
+/// Legacy Minecraft versions prior to 1.9 (and any version JSON declaring `--userProperties`)
+/// require `--userProperties {}` on startup.
+pub fn needs_user_properties_arg(mc_version: &str, minecraft_arguments: Option<&str>) -> bool {
+    if minecraft_arguments.is_some_and(|ma| ma.contains("--userProperties")) {
+        return true;
+    }
+    if let Some(rest) = mc_version.trim().strip_prefix("1.") {
+        if let Some(minor) = rest
+            .split(['.', '-', '_', '+'])
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+        {
+            return minor < 9;
+        }
+    }
+    false
+}
+
+/// Mojang added `--versionType` in 1.9.3/1.9.4; omit it when legacy JSON `minecraftArguments`
+/// does not declare `--versionType` (or for `< 1.9`).
+pub fn supports_version_type_arg(mc_version: &str, minecraft_arguments: Option<&str>) -> bool {
+    if let Some(ma) = minecraft_arguments {
+        return ma.contains("--versionType");
+    }
+    if let Some(rest) = mc_version.trim().strip_prefix("1.") {
+        if let Some(minor) = rest
+            .split(['.', '-', '_', '+'])
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+        {
+            return minor >= 9;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{needs_user_properties_arg, resolve_launch_version_type, supports_version_type_arg};
+
+    #[test]
+    fn test_resolve_launch_version_type_preserves_original_and_avoids_watermark() {
+        assert_eq!(resolve_launch_version_type(None), "release");
+        assert_eq!(resolve_launch_version_type(Some("")), "release");
+        assert_eq!(resolve_launch_version_type(Some("  ")), "release");
+        assert_eq!(resolve_launch_version_type(Some("release")), "release");
+        assert_eq!(resolve_launch_version_type(Some("snapshot")), "snapshot");
+        assert_eq!(resolve_launch_version_type(Some("old_beta")), "old_beta");
+    }
+
+    #[test]
+    fn test_legacy_user_properties_and_version_type_flags() {
+        let mc_189 = "--username ${auth_player_name} --userProperties ${user_properties} --userType ${user_type}";
+        assert!(needs_user_properties_arg("1.8.9", Some(mc_189)));
+        assert!(needs_user_properties_arg("1.7.10", None));
+        assert!(!supports_version_type_arg("1.8.9", Some(mc_189)));
+        assert!(!supports_version_type_arg("1.8.9", None));
+
+        let mc_1122 = "--username ${auth_player_name} --userType ${user_type} --versionType ${version_type}";
+        assert!(!needs_user_properties_arg("1.12.2", Some(mc_1122)));
+        assert!(supports_version_type_arg("1.12.2", Some(mc_1122)));
+        assert!(!needs_user_properties_arg("1.13.2", None));
+        assert!(supports_version_type_arg("1.13.2", None));
+    }
 }

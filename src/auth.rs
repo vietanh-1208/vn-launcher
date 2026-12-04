@@ -673,57 +673,155 @@ fn elyby_validate_or_refresh(client: &Client, acc: &mut Account) -> Result<bool,
     Ok(true)
 }
 
+const AUTHLIB_INJECTOR_1_2_8_SHA256: &str = "9c7f4343e6c82034958ffb48c14a2cb0c85928be7283103ce17da00c6d5a7b10";
+
+fn authlib_injector_candidate_urls(mut dynamic_urls: Vec<String>) -> Vec<String> {
+    let fallbacks = [
+        "https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar",
+        "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/56/authlib-injector-1.2.8.jar",
+        "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar",
+    ];
+    for fb in fallbacks {
+        dynamic_urls.push(fb.to_string());
+    }
+    let mut deduped = Vec::new();
+    for u in dynamic_urls {
+        let t = u.trim().to_string();
+        if !t.is_empty() && !deduped.contains(&t) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
+fn verify_authlib_injector_payload(bytes: &[u8], expected_sha256: Option<&str>) -> Result<String, String> {
+    if bytes.len() <= 10_000 || !bytes.starts_with(b"PK\x03\x04") {
+        return Err(format!(
+            "tệp tải về không phải JAR hợp lệ ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let actual_sha = crate::mojang::sha256_bytes_hex(bytes);
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            return Err(format!("sai SHA-256 ({} != {})", actual_sha, exp));
+        }
+    }
+    Ok(actual_sha)
+}
+
 pub fn ensure_authlib_injector(client: &Client, runtimes_dir: &Path) -> Result<PathBuf, String> {
-    let _ = fs::create_dir_all(runtimes_dir);
+    if let Err(e) = fs::create_dir_all(runtimes_dir) {
+        return Err(format!(
+            "Không tạo được thư mục lưu authlib-injector ({}): {}",
+            runtimes_dir.display(),
+            e
+        ));
+    }
     let jar_path = runtimes_dir.join("authlib-injector.jar");
     let ver_marker_path = runtimes_dir.join("authlib-injector.sha256");
-    let has_cached_jar = fs::metadata(&jar_path).map(|m| m.len() > 10_000).unwrap_or(false);
+    let has_cached_jar = fs::read(&jar_path)
+        .map(|b| verify_authlib_injector_payload(&b, None).is_ok())
+        .unwrap_or(false);
     let cached_sha = fs::read_to_string(&ver_marker_path).unwrap_or_default().trim().to_string();
 
-    let mut urls = Vec::new();
+    let mut dynamic_urls = Vec::new();
     let mut remote_sha = String::new();
-    if let Ok(resp) = client
-        .get("https://authlib-injector.yushi.moe/artifact/latest.json")
-        .timeout(Duration::from_secs(10))
-        .send()
-    {
-        if let Ok(v) = resp.json::<Value>() {
-            if let Some(sha) = v.pointer("/checksums/sha256").and_then(|x| x.as_str()) {
-                remote_sha = sha.trim().to_string();
+    let mut meta_errors = Vec::new();
+    for meta_url in [
+        "https://authlib-injector.yushi.moe/artifact/latest.json",
+        "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/latest.json",
+    ] {
+        match client
+            .get(meta_url)
+            .header("User-Agent", crate::updater::app_user_agent())
+            .timeout(Duration::from_secs(10))
+            .send()
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>() {
+                    if remote_sha.is_empty() {
+                        if let Some(sha) = v.pointer("/checksums/sha256").and_then(|x| x.as_str()) {
+                            remote_sha = sha.trim().to_string();
+                        }
+                    }
+                    if let Some(u) = v.get("download_url").and_then(|x| x.as_str()) {
+                        dynamic_urls.push(u.to_string());
+                    }
+                }
             }
-            if let Some(u) = v.get("download_url").and_then(|x| x.as_str()) {
-                urls.push(u.to_string());
-            }
+            Ok(resp) => meta_errors.push(format!("{}: HTTP {}", meta_url, resp.status())),
+            Err(e) => meta_errors.push(format!("{}: {}", meta_url, e)),
         }
     }
 
-    // Reuse existing jar when SHA-256 already matches latest, or when offline with a cached jar
-    if has_cached_jar && ((!cached_sha.is_empty() && cached_sha == remote_sha) || (remote_sha.is_empty() && !cached_sha.is_empty())) {
+    // Reuse existing jar when SHA-256 already matches latest, or when offline with a valid cached jar
+    if has_cached_jar
+        && ((!cached_sha.is_empty() && cached_sha.eq_ignore_ascii_case(&remote_sha))
+            || (remote_sha.is_empty() && !cached_sha.is_empty()))
+    {
         return Ok(jar_path);
     }
 
-    urls.push("https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar".to_string());
-    urls.push("https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar".to_string());
+    let urls = authlib_injector_candidate_urls(dynamic_urls);
+    let mut last_err = meta_errors
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "không nhận được phản hồi".to_string());
 
-    for url in urls {
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(30)).send() {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 10_000 {
-                        fs::write(&jar_path, &bytes)
-                            .map_err(|e| format!("Không lưu được authlib-injector.jar: {}", e))?;
-                        let marker = if !remote_sha.is_empty() { remote_sha } else { "1.2.8".into() };
-                        let _ = fs::write(&ver_marker_path, marker);
-                        return Ok(jar_path);
-                    }
-                }
+    for url in &urls {
+        let expected_sha = if url.contains("authlib-injector-1.2.8.jar") && remote_sha.is_empty() {
+            Some(AUTHLIB_INJECTOR_1_2_8_SHA256)
+        } else if !remote_sha.is_empty() && !url.contains("authlib-injector-1.2.8.jar") {
+            Some(remote_sha.as_str())
+        } else if !remote_sha.is_empty() && remote_sha.eq_ignore_ascii_case(AUTHLIB_INJECTOR_1_2_8_SHA256) {
+            Some(remote_sha.as_str())
+        } else {
+            None
+        };
+
+        for attempt in 1..=2 {
+            match client
+                .get(url)
+                .header("User-Agent", crate::updater::app_user_agent())
+                .timeout(Duration::from_secs(30))
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => match resp.bytes() {
+                    Ok(bytes) => match verify_authlib_injector_payload(&bytes, expected_sha) {
+                        Ok(actual_sha) => {
+                            let tmp_path = runtimes_dir.join(format!("authlib-injector.jar.tmp.{}", std::process::id()));
+                            fs::write(&tmp_path, &bytes)
+                                .map_err(|e| format!("Không lưu được authlib-injector.jar ({}): {}", tmp_path.display(), e))?;
+                            if jar_path.exists() {
+                                let _ = fs::remove_file(&jar_path);
+                            }
+                            if let Err(e) = fs::rename(&tmp_path, &jar_path) {
+                                let _ = fs::remove_file(&tmp_path);
+                                return Err(format!("Không ghi được authlib-injector.jar ({}): {}", jar_path.display(), e));
+                            }
+                            let _ = fs::write(&ver_marker_path, actual_sha);
+                            return Ok(jar_path);
+                        }
+                        Err(e) => last_err = format!("{} ({})", url, e),
+                    },
+                    Err(e) => last_err = format!("{} (lỗi đọc stream: {})", url, e),
+                },
+                Ok(resp) => last_err = format!("{} (HTTP {})", url, resp.status()),
+                Err(e) => last_err = format!("{} ({})", url, e),
+            }
+            if attempt == 1 {
+                std::thread::sleep(Duration::from_millis(300));
             }
         }
     }
     if has_cached_jar {
         return Ok(jar_path);
     }
-    Err("Không tải được authlib-injector.jar để hỗ trợ skin Ely.by.".into())
+    Err(format!(
+        "Không tải được authlib-injector.jar để hỗ trợ skin Ely.by (Chi tiết: {}). Hãy kiểm tra mạng/DNS hoặc tắt VPN/tường lửa rồi thử lại.",
+        last_err
+    ))
 }
 
 fn str_field(v: &Value, key: &str) -> Result<String, String> {
@@ -746,5 +844,27 @@ mod tests {
         assert!(!dbg.contains("SECRET_ACCESS_TOKEN_123"));
         assert!(!dbg.contains("SECRET_REFRESH_TOKEN_456"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_authlib_injector_mirror_plan_and_payload_validation() {
+        let plan = authlib_injector_candidate_urls(vec![
+            "https://authlib-injector.yushi.moe/artifact/56/authlib-injector-1.2.8.jar".into(),
+            "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/56/authlib-injector-1.2.8.jar".into(),
+        ]);
+        assert_eq!(plan.len(), 3, "duplicates must be removed while keeping 3 distinct hosts");
+        assert!(plan.iter().any(|u| u.contains("yushi.moe")));
+        assert!(plan.iter().any(|u| u.contains("bmclapi2.bangbang93.com")));
+        assert!(plan.iter().any(|u| u.contains("github.com")));
+
+        // HTML error page > 10KB must be rejected (requires PK\x03\x04 ZIP/JAR signature)
+        let fake_html = vec![b'<'; 15_000];
+        assert!(verify_authlib_injector_payload(&fake_html, None).is_err());
+
+        let mut valid_jar = b"PK\x03\x04".to_vec();
+        valid_jar.resize(12_000, b'A');
+        let sha = crate::mojang::sha256_bytes_hex(&valid_jar);
+        assert_eq!(verify_authlib_injector_payload(&valid_jar, Some(&sha)).unwrap(), sha);
+        assert!(verify_authlib_injector_payload(&valid_jar, Some(&"0".repeat(64))).is_err());
     }
 }

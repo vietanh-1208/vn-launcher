@@ -38,16 +38,27 @@ pub fn render_performance_card(
 
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            title(ui, "Hiệu năng & Tối ưu phần cứng");
-            pill(ui, &format!("Hồ sơ: {}", eff.label()));
+            title(ui, t(I18nKey::OptPerfTitle));
+            pill(ui, &tf(I18nKey::OptProfileBadge, &[("profile", eff.label())]));
         });
 
+        let total_gb = format!("{:.1}", total_ram as f32 / 1024.0);
+        let rec_gb = format!("{:.1}", rec_ram as f32 / 1024.0);
         if hw.ram_mb > 0 {
-            let gpu_tag = if hw.has_dedicated_gpu { "Card rời" } else { "Card onboard" };
-            let cpu_disp = if hw.cpu_name.trim().is_empty() {
-                format!("{} luồng", hw.cpu_threads)
+            let gpu_tag = if hw.has_dedicated_gpu {
+                t(I18nKey::OptGpuDedicated)
             } else {
-                format!("{} ({} luồng)", hw.cpu_name.trim(), hw.cpu_threads)
+                t(I18nKey::OptGpuOnboard)
+            };
+            let threads_str = hw.cpu_threads.to_string();
+            let cpu_disp = if hw.cpu_name.trim().is_empty() {
+                tf(I18nKey::OptCpuThreads, &[("threads", &threads_str)])
+            } else {
+                format!(
+                    "{} ({})",
+                    hw.cpu_name.trim(),
+                    tf(I18nKey::OptCpuThreads, &[("threads", &threads_str)])
+                )
             };
             let gpu_disp = if hw.gpu_name.trim().is_empty() {
                 gpu_tag.to_string()
@@ -56,28 +67,29 @@ pub fn render_performance_card(
             };
             hint(
                 ui,
-                &format!(
-                    "Phần cứng: {} · RAM {:.1} GB · GPU: {} · Khuyên dùng: {:.1} GB RAM",
-                    cpu_disp,
-                    total_ram as f32 / 1024.0,
-                    gpu_disp,
-                    rec_ram as f32 / 1024.0
+                &tf(
+                    I18nKey::OptHwSummary,
+                    &[
+                        ("cpu", &cpu_disp),
+                        ("total_gb", &total_gb),
+                        ("gpu", &gpu_disp),
+                        ("rec_gb", &rec_gb),
+                    ],
                 ),
             );
         } else {
             hint(
                 ui,
-                &format!(
-                    "Đang quét CPU/GPU... Máy có {:.1} GB RAM. Mức khuyên dùng: {:.1} GB.",
-                    total_ram as f32 / 1024.0,
-                    rec_ram as f32 / 1024.0
+                &tf(
+                    I18nKey::OptHwScanning,
+                    &[("total_gb", &total_gb), ("rec_gb", &rec_gb)],
                 ),
             );
         }
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Chế độ tối ưu:").color(pal().text));
+            ui.label(RichText::new(t(I18nKey::OptModeLabel)).color(pal().text));
             for mode in [
                 OptimizationProfile::Auto,
                 OptimizationProfile::Low,
@@ -95,11 +107,12 @@ pub fn render_performance_card(
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            let cur_gb = format!("{:.1}", inst.ram_mb as f32 / 1024.0);
+            let max_gb = format!("{:.1}", max_ram as f32 / 1024.0);
             ui.label(
-                RichText::new(format!(
-                    "RAM cho game: {:.1} GB (tối đa {:.1} GB)",
-                    inst.ram_mb as f32 / 1024.0,
-                    max_ram as f32 / 1024.0
+                RichText::new(tf(
+                    I18nKey::OptRamForGame,
+                    &[("cur_gb", &cur_gb), ("max_gb", &max_gb)],
                 ))
                 .color(pal().text),
             );
@@ -113,39 +126,30 @@ pub fn render_performance_card(
             {
                 actions.save = true;
             }
-            if inst.ram_mb != rec_ram && ui.add(btn_soft("Dùng mức khuyên dùng")).clicked() {
+            if inst.ram_mb != rec_ram && ui.add(btn_soft(t(I18nKey::OptUseRecommended))).clicked() {
                 inst.ram_mb = rec_ram;
                 actions.save = true;
             }
         });
 
         if inst.ram_mb > rec_ram {
-            notice(
-                ui,
-                "Cấp quá nhiều RAM khiến Windows thiếu bộ nhớ và game dễ giật (GC spike). Hãy dùng mức khuyên dùng.",
-            );
+            notice(ui, t(I18nKey::OptTooMuchRamWarn));
         }
 
         if has_bobby && has_dh {
             ui.add_space(4.0);
-            notice(
-                ui,
-                "⚠ Phát hiện cả Bobby và Distant Horizons cùng lúc! Nên chỉ giữ 1 mod mở rộng tầm nhìn để tránh xung đột render và ngốn tài nguyên kép.",
-            );
+            notice(ui, t(I18nKey::OptBobbyDhConflict));
         }
 
         if eff == EffectiveProfile::Low && (has_bobby || has_dh) {
             ui.add_space(4.0);
-            notice(
-                ui,
-                "⚠ Máy yếu đang chạy hồ sơ Tiết kiệm: bật gói 1024 đoạn (Bobby / Distant Horizons) có thể gây tụt FPS hoặc tràn RAM.",
-            );
+            notice(ui, t(I18nKey::OptLowProfileLodWarn));
         }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Cửa sổ game").color(pal().text));
-            if ui.checkbox(&mut inst.fullscreen, "Toàn màn hình").changed() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t(I18nKey::OptGameWindow)).color(pal().text));
+            if ui.checkbox(&mut inst.fullscreen, t(I18nKey::OptFullscreen)).changed() {
                 actions.save = true;
             }
             if !inst.fullscreen {
@@ -176,15 +180,12 @@ pub fn render_performance_card(
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!busy, btn_primary("⚡ Tự động tối ưu đồ hoạ"))
+                .add_enabled(!busy, btn_primary(t(I18nKey::OptAutoGfxBtn)))
                 .clicked()
             {
                 actions.optimize_gfx = true;
             }
-            hint(
-                ui,
-                "Áp dụng cấu hình theo hồ sơ phần cứng (không ghi đè giảm tầm nhìn nếu đang bật Bobby / Distant Horizons).",
-            );
+            hint(ui, t(I18nKey::OptAutoGfxHint));
         });
 
         if !has_sodium || can_undo {
@@ -192,32 +193,32 @@ pub fn render_performance_card(
             let (opt_enabled, opt_btn_text, opt_reason) = match eligibility {
                 OptimizeEligibility::Eligible(_) => (
                     !busy,
-                    "⚡ Tự động cài mod tối ưu (Xem trước)",
-                    "Đã có manifest xác minh cho phiên bản & loader này; sẽ cho xem trước Thêm/Thay thế/Gỡ trước khi ghi vào mods/.".to_string(),
+                    t(I18nKey::OptInstallPackPreview),
+                    t(I18nKey::OptInstallPackEligibleHint).to_string(),
                 ),
                 OptimizeEligibility::DisabledVanilla { reason } => (
                     !busy,
-                    "Cài gói tăng FPS (Chọn Loader)",
+                    t(I18nKey::OptInstallPackVanilla),
                     reason.clone(),
                 ),
                 OptimizeEligibility::DisabledOutOfScope { reason } => (
                     false,
-                    "Tự động cài mod tối ưu (Không hỗ trợ bản này)",
+                    t(I18nKey::OptInstallPackOutOfScope),
                     reason.clone(),
                 ),
                 OptimizeEligibility::DisabledModpack { reason, .. } => (
                     false,
-                    "Tự động cài mod tối ưu (Khóa cho Modpack)",
+                    t(I18nKey::OptInstallPackModpack),
                     reason.clone(),
                 ),
                 OptimizeEligibility::DisabledUnsupported { reason } => (
                     false,
-                    "Tự động cài mod tối ưu (Chưa hỗ trợ)",
+                    t(I18nKey::OptInstallPackUnsupported),
                     reason.clone(),
                 ),
                 OptimizeEligibility::DisabledUnverified { reason } => (
                     false,
-                    "Tự động cài mod tối ưu (Chưa xác minh)",
+                    t(I18nKey::OptInstallPackUnverified),
                     reason.clone(),
                 ),
             };
@@ -226,7 +227,7 @@ pub fn render_performance_card(
                     if ui.add_enabled(opt_enabled, btn_soft(opt_btn_text)).clicked() {
                         actions.install_fps = true;
                     }
-                    if can_undo && ui.add_enabled(!busy, btn_soft("↩ Hoàn tác bộ mod vừa cài")).clicked() {
+                    if can_undo && ui.add_enabled(!busy, btn_soft(t(I18nKey::OptUndoPackShort))).clicked() {
                         actions.undo_optimize = true;
                     }
                 });
@@ -234,7 +235,7 @@ pub fn render_performance_card(
                 hint(ui, &opt_reason);
             } else if can_undo {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!busy, btn_soft("↩ Hoàn tác bộ mod tối ưu vừa cài")).clicked() {
+                    if ui.add_enabled(!busy, btn_soft(t(I18nKey::OptUndoPackFull))).clicked() {
                         actions.undo_optimize = true;
                     }
                 });

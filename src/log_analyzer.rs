@@ -12,8 +12,8 @@ pub enum LogViewMode {
 impl LogViewMode {
     pub fn label(&self) -> &'static str {
         match self {
-            LogViewMode::VietnameseExplained => "Tiếng Việt — giải thích",
-            LogViewMode::OriginalRaw => "Nguyên bản — không dịch",
+            LogViewMode::VietnameseExplained => crate::ui::tr("Tiếng Việt — giải thích", "Explained — summary"),
+            LogViewMode::OriginalRaw => crate::ui::tr("Nguyên bản — không dịch", "Original — raw log"),
         }
     }
 }
@@ -30,9 +30,9 @@ impl LogSeverity {
     pub fn label(&self) -> &'static str {
         match self {
             LogSeverity::Info => "INFO",
-            LogSeverity::Warning => "Cảnh báo",
-            LogSeverity::NonFatalError => "Lỗi không nghiêm trọng",
-            LogSeverity::FatalCrash => "Lỗi kết thúc game",
+            LogSeverity::Warning => crate::ui::tr("Cảnh báo", "Warning"),
+            LogSeverity::NonFatalError => crate::ui::tr("Lỗi không nghiêm trọng", "Non-fatal error"),
+            LogSeverity::FatalCrash => crate::ui::tr("Lỗi kết thúc game", "Fatal crash"),
         }
     }
 }
@@ -149,9 +149,15 @@ fn is_real_mixin_conflict_line(lower: &str) -> bool {
     {
         return true;
     }
-    // Strip NeoForge transformer metadata suffix (`{neoforge:mixin[...]}`) so package paths like
-    // `resource_pack_conflict_handling.MixinMinecraft` on unrelated exceptions never trigger MixinError.
-    let head = lower.split("{neoforge:").next().unwrap_or(lower);
+    // Strip NeoForge & Forge transformer metadata suffixes (`{neoforge:...}`, `{re:mixin,...}`)
+    // so package paths/annotations on unrelated exceptions never trigger MixinError.
+    let head = lower
+        .split("{neoforge:")
+        .next()
+        .unwrap_or(lower)
+        .split("{re:")
+        .next()
+        .unwrap_or(lower);
     head.contains("mixin") && (head.contains("failed") || head.contains("conflict"))
 }
 
@@ -290,7 +296,18 @@ fn extract_mod_resolution_details(lines: &[String], idx: usize) -> Option<(Strin
 
     let mut depends_clauses: Vec<String> = Vec::new();
     let mut breaks_clauses: Vec<String> = Vec::new();
+    let mut missing_candidates: Vec<String> = Vec::new();
+    let mut missing_dep_ids: Vec<String> = Vec::new();
+    let mut missing_lines: Vec<String> = Vec::new();
+    let mut requirer_mods: Vec<String> = Vec::new();
+    let mut version_mismatch_lines: Vec<String> = Vec::new();
     let mut is_sodium_iris = false;
+
+    let push_unique_str = |vec: &mut Vec<String>, val: String| {
+        if !val.is_empty() && !vec.iter().any(|x| x == &val) {
+            vec.push(val);
+        }
+    };
 
     for raw in window {
         let l = raw.trim();
@@ -308,14 +325,19 @@ fn extract_mod_resolution_details(lines: &[String], idx: usize) -> Option<(Strin
                     if rb > lb {
                         let subject = after[..lb].trim();
                         let inner = after[lb + 1..rb].trim();
-                        let clause_low = format!("{} {}", subject, inner).to_lowercase();
-                        if clause_low.contains("sodium") && clause_low.contains("iris") {
-                            is_sodium_iris = true;
-                        }
-                        if is_neg || inner.to_lowercase().starts_with("breaks ") || inner.to_lowercase().starts_with("conflicts ") {
+                        let inner_low = inner.to_ascii_lowercase();
+                        let clause_low = format!("{} {}", subject, inner).to_ascii_lowercase();
+                        let is_conflict_clause = is_neg
+                            || inner_low.starts_with("breaks ")
+                            || inner_low.starts_with("conflicts ");
+                        if is_conflict_clause {
+                            if clause_low.contains("sodium") && clause_low.contains("iris") {
+                                is_sodium_iris = true;
+                            }
                             breaks_clauses.push(format!("{} ({})", subject, inner));
-                        } else if inner.to_lowercase().starts_with("depends ") {
+                        } else if inner_low.starts_with("depends ") {
                             depends_clauses.push(format!("{} ({})", subject, inner));
+                            push_unique_str(&mut requirer_mods, subject.to_string());
                         }
                         let next_abs = scan_idx + "HARD_DEP ".len() + rb + 1;
                         if let Some(rel) = l[next_abs..].find("HARD_DEP ") {
@@ -328,9 +350,33 @@ fn extract_mod_resolution_details(lines: &[String], idx: usize) -> Option<(Strin
             }
         }
 
+        // Fabric trace missing candidate:
+        // HARD_DEP_NO_CANDIDATE fabric-api @ [*]
+        let mut no_cand_offset = 0usize;
+        while let Some(rel) = l[no_cand_offset..].find("HARD_DEP_NO_CANDIDATE ") {
+            let abs = no_cand_offset + rel + "HARD_DEP_NO_CANDIDATE ".len();
+            let after = &l[abs..];
+            let candidate = if let Some(at_pos) = after.find("@ [") {
+                if let Some(close_b) = after[at_pos..].find(']') {
+                    after[..at_pos + close_b + 1].trim()
+                } else {
+                    after.split(',').next().unwrap_or(after).trim()
+                }
+            } else {
+                after.split([',', ']']).next().unwrap_or(after).trim()
+            };
+            if !candidate.is_empty() {
+                push_unique_str(&mut missing_candidates, candidate.to_string());
+                if let Some(dep_id) = candidate.split_whitespace().next() {
+                    push_unique_str(&mut missing_dep_ids, dep_id.to_lowercase());
+                }
+            }
+            no_cand_offset = abs;
+        }
+
         // FormattedException line:
         // "Mod 'Sodium' (sodium) 0.9.3+mc26.3 is incompatible with version 1.12.0 or earlier of mod 'Iris' (iris), yet a conflicting version is present: 1.11.7+mc26.3!"
-        if ll.contains("is incompatible with") {
+        if ll.contains("is incompatible with") || ll.contains("yet a conflicting version is present") || ll.contains("conflicts with") {
             let clean = l.trim_start_matches('-').trim();
             if ll.contains("sodium") && ll.contains("iris") {
                 is_sodium_iris = true;
@@ -338,45 +384,186 @@ fn extract_mod_resolution_details(lines: &[String], idx: usize) -> Option<(Strin
             if !clean.is_empty() && !breaks_clauses.iter().any(|b| b.contains(clean)) {
                 breaks_clauses.push(clean.to_string());
             }
+        } else if ll.contains("which is missing")
+            || ll.contains("requires any version of")
+            || ll.contains("is not installed")
+            || ll.contains("could not find required mod")
+        {
+            let clean = l.trim_start_matches('-').trim();
+            let clean_low = clean.to_ascii_lowercase();
+            push_unique_str(&mut missing_lines, clean.to_string());
+            if let Some(req_pos) = clean_low.find(" requires ") {
+                let req_part = clean[..req_pos].trim();
+                let req_clean = req_part
+                    .strip_prefix("Mod ")
+                    .or_else(|| req_part.strip_prefix("mod "))
+                    .unwrap_or(req_part)
+                    .trim();
+                if !req_clean.is_empty() {
+                    // Prefer descriptive FormattedException mod name over bare trace id
+                    if !requirer_mods.iter().any(|x| x == req_clean) {
+                        requirer_mods.insert(0, req_clean.to_string());
+                    }
+                }
+                let after_req = &clean[req_pos + " requires ".len()..];
+                let after_req_low = after_req.to_ascii_lowercase();
+                let raw_dep = if let Some(p) = after_req_low.find("any version of mod ") {
+                    &after_req[p + "any version of mod ".len()..]
+                } else if let Some(p) = after_req_low.find("any version of ") {
+                    &after_req[p + "any version of ".len()..]
+                } else if let Some(p) = after_req_low.find(" of mod ") {
+                    &after_req[p + " of mod ".len()..]
+                } else if let Some(p) = after_req_low.find(" of ") {
+                    &after_req[p + " of ".len()..]
+                } else {
+                    after_req
+                };
+                let dep_part = raw_dep.split([',', '!']).next().unwrap_or(raw_dep).trim();
+                let dep_clean = dep_part
+                    .strip_prefix("mod ")
+                    .or_else(|| dep_part.strip_prefix("Mod "))
+                    .unwrap_or(dep_part)
+                    .trim();
+                let dep_id = if let (Some(lp), Some(rp)) = (dep_clean.rfind('('), dep_clean.rfind(')')) {
+                    if rp > lp + 1 {
+                        dep_clean[lp + 1..rp].trim()
+                    } else {
+                        dep_clean
+                    }
+                } else {
+                    dep_clean
+                };
+                if !dep_id.is_empty() {
+                    push_unique_str(&mut missing_dep_ids, dep_id.to_ascii_lowercase());
+                }
+            }
+        } else if ll.contains("non-matching version is present") || ll.contains("but only version") {
+            let clean = l.trim_start_matches('-').trim();
+            push_unique_str(&mut version_mismatch_lines, clean.to_string());
         }
     }
 
-    if depends_clauses.is_empty() && breaks_clauses.is_empty() {
+    if depends_clauses.is_empty()
+        && breaks_clauses.is_empty()
+        && missing_candidates.is_empty()
+        && missing_lines.is_empty()
+        && version_mismatch_lines.is_empty()
+    {
         return None;
     }
 
-    let title_vi = if is_sodium_iris {
-        "Xung đột phiên bản Sodium và Iris Shaders (depends / breaks)".to_string()
-    } else if !breaks_clauses.is_empty() {
-        "Xung đột tương thích phiên bản mod (breaks / depends)".to_string()
-    } else {
-        "Thiếu hoặc không khớp phiên bản dependency bắt buộc".to_string()
-    };
+    // 1. Explicit version conflict (breaks / conflicts / incompatible)
+    if !breaks_clauses.is_empty()
+        || (is_sodium_iris
+            && (low.contains("is incompatible with")
+                || low.contains("breaks ")
+                || low.contains("conflicts ")))
+    {
+        let title_vi = if is_sodium_iris {
+            "Xung đột phiên bản Sodium và Iris Shaders (depends / breaks)".to_string()
+        } else {
+            "Xung đột tương thích phiên bản mod (breaks / depends)".to_string()
+        };
 
+        let mut parts = Vec::new();
+        if !depends_clauses.is_empty() {
+            parts.push(format!("Yêu cầu phụ thuộc (depends): {}", depends_clauses.join("; ")));
+        }
+        if !breaks_clauses.is_empty() {
+            parts.push(format!("Xung đột không tương thích (breaks): {}", breaks_clauses.join("; ")));
+        }
+        if parts.is_empty() && low.contains("sodium") && low.contains("iris") {
+            parts.push("Sodium và Iris đang khai báo xung đột phiên bản với nhau trong metadata.".to_string());
+        }
+        let explanation_vi = format!(
+            "Loader phát hiện xung đột ràng buộc hai chiều giữa các mod: {}. Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường.",
+            parts.join(" | ")
+        );
+
+        let suggestion_vi = if is_sodium_iris {
+            "Không chỉ cài thêm dependency một chiều: hãy đồng bộ đúng cặp phiên bản Sodium và Iris tương thích hai chiều với nhau (ví dụ trên MC 26.3 dùng Sodium 0.9.2+mc26.3 với Iris 1.11.7+mc26.3 vì Sodium 0.9.3+mc26.3 khai báo breaks Iris <=1.12.0), hoặc tắt tạm Iris nếu chỉ cần chạy Sodium.".to_string()
+        } else {
+            "Kiểm tra đúng hai mod xung đột được nêu nguyên văn ở nhật ký bên dưới để hạ/nâng về cặp phiên bản tương thích hai chiều hoặc tắt bớt 1 mod.".to_string()
+        };
+
+        return Some((title_vi, explanation_vi, suggestion_vi));
+    }
+
+    // 2. Missing dependency / missing library mod (e.g. AppleSkin missing fabric-api)
+    let has_missing = !missing_candidates.is_empty()
+        || !missing_lines.is_empty()
+        || low.contains("which is missing")
+        || low.contains("requires any version of")
+        || low.contains("hard_dep_no_candidate");
+    if has_missing {
+        let missing_fabric_api = missing_dep_ids
+            .iter()
+            .any(|id| id == "fabric-api" || id == "fabric" || id.contains("(fabric-api)"))
+            || missing_lines.iter().any(|m| {
+                let ml = m.to_lowercase();
+                ml.contains("fabric-api") || ml.contains("fabric api")
+            });
+        let requirer_label = if requirer_mods.is_empty() {
+            String::new()
+        } else {
+            requirer_mods.into_iter().take(3).collect::<Vec<_>>().join(", ")
+        };
+
+        let title_vi = if missing_fabric_api {
+            if requirer_label.is_empty() {
+                "Thiếu Fabric API phù hợp (bắt buộc bởi mod đã cài)".to_string()
+            } else {
+                format!("Thiếu Fabric API phù hợp (bắt buộc bởi {})", requirer_label)
+            }
+        } else if !missing_dep_ids.is_empty() {
+            let deps_label = missing_dep_ids.join(", ");
+            if requirer_label.is_empty() {
+                format!("Thiếu dependency bắt buộc: {}", deps_label)
+            } else {
+                format!("Thiếu dependency '{}' (bắt buộc bởi {})", deps_label, requirer_label)
+            }
+        } else {
+            "Thiếu file mod hoặc thư viện phụ thuộc (dependency) bắt buộc".to_string()
+        };
+
+        let mut parts = Vec::new();
+        if !missing_lines.is_empty() {
+            parts.push(missing_lines.join("; "));
+        }
+        if !missing_candidates.is_empty() {
+            parts.push(format!("Thiếu ứng viên dependency (HARD_DEP_NO_CANDIDATE): {}", missing_candidates.join("; ")));
+        }
+        if !depends_clauses.is_empty() {
+            parts.push(format!("Yêu cầu phụ thuộc (depends): {}", depends_clauses.join("; ")));
+        }
+        let explanation_vi = format!(
+            "Loader báo thiếu file mod/thư viện phụ thuộc bắt buộc trong thư mục mods/: {}. Đây là lỗi thiếu dependency còn thiếu, cần cài bổ sung mod phụ thuộc tương ứng.",
+            parts.join(" | ")
+        );
+        let suggestion_vi = if missing_fabric_api {
+            "Tải và cài Fabric API khớp đúng phiên bản Minecraft hiện tại vào thư mục mods/ (bạn có thể cài trực tiếp trong Kho Modrinth ở tab Mod & Gói).".to_string()
+        } else {
+            "Cài đúng mod/thư viện phụ thuộc bị thiếu được nêu trong thông báo gốc bên dưới (khớp MC version và loader hiện tại).".to_string()
+        };
+        return Some((title_vi, explanation_vi, suggestion_vi));
+    }
+
+    // 3. Mismatching dependency version already installed (no breaks/conflicts)
     let mut parts = Vec::new();
+    if !version_mismatch_lines.is_empty() {
+        parts.push(version_mismatch_lines.join("; "));
+    }
     if !depends_clauses.is_empty() {
         parts.push(format!("Yêu cầu phụ thuộc (depends): {}", depends_clauses.join("; ")));
     }
-    if !breaks_clauses.is_empty() {
-        parts.push(format!("Xung đột không tương thích (breaks): {}", breaks_clauses.join("; ")));
-    }
-    if parts.is_empty() && low.contains("sodium") && low.contains("iris") {
-        parts.push("Sodium và Iris đang khai báo xung đột phiên bản với nhau trong metadata.".to_string());
-    }
-    let explanation_vi = format!(
-        "Loader phát hiện xung đột ràng buộc hai chiều giữa các mod: {}. Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường.",
-        parts.join(" | ")
-    );
-
-    let suggestion_vi = if is_sodium_iris {
-        "Không chỉ cài thêm dependency một chiều: hãy đồng bộ đúng cặp phiên bản Sodium và Iris tương thích hai chiều với nhau (ví dụ trên MC 26.3 dùng Sodium 0.9.2+mc26.3 với Iris 1.11.7+mc26.3 vì Sodium 0.9.3+mc26.3 khai báo breaks Iris <=1.12.0), hoặc tắt tạm Iris nếu chỉ cần chạy Sodium.".to_string()
-    } else if !breaks_clauses.is_empty() {
-        "Kiểm tra đúng hai mod xung đột được nêu nguyên văn ở nhật ký bên dưới để hạ/nâng về cặp phiên bản tương thích hai chiều hoặc tắt bớt 1 mod.".to_string()
-    } else {
-        "Cài đúng phiên bản dependency được nêu trong thông báo gốc bên dưới (khớp MC version và loader hiện tại).".to_string()
-    };
-
-    Some((title_vi, explanation_vi, suggestion_vi))
+    Some((
+        "Thiếu hoặc không khớp phiên bản dependency bắt buộc".to_string(),
+        format!(
+            "Bộ nạp mod phát hiện phiên bản thư viện phụ thuộc hiện có chưa khớp yêu cầu: {}.",
+            parts.join(" | ")
+        ),
+        "Cài đúng phiên bản dependency được nêu trong thông báo gốc bên dưới (khớp MC version và loader hiện tại).".to_string(),
+    ))
 }
 
 pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &AccountKind) -> LogAnalysisSummary {
@@ -412,11 +599,70 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
         if is_warn
             && (lower.contains("refmap")
                 || lower.contains("reference map")
+                || lower.contains("skipping method.")
                 || lower.contains("failed to check for updates")
                 || lower.contains("update check")
                 || lower.contains("version check")
                 || lower.contains("failed to find mojang logo"))
         {
+            continue;
+        }
+
+        // Group 1a: Missing Fabric Loader startup class (KnotClient / ClassNotFoundException)
+        if lower.contains("net.fabricmc.loader.impl.launch.knot.knotclient")
+            && (lower.contains("could not find or load main class")
+                || lower.contains("classnotfoundexception"))
+        {
+            push_unique(
+                "fabric_knot_missing",
+                LogEntryExplained {
+                    timestamp: ts,
+                    severity: LogSeverity::FatalCrash,
+                    group: LogDiagnosticGroup::DependencyOrLoader,
+                    title_vi: crate::ui::tr("Thiếu lớp khởi động Fabric Loader (KnotClient)", "Missing Fabric Loader startup class (KnotClient)").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Java không tìm thấy lớp chính 'net.fabricmc.loader.impl.launch.knot.KnotClient' trong classpath. Nguyên nhân thường do file JAR fabric-loader bị thiếu/hỏng khi tải, hoặc đường dẫn thư mục dữ liệu (ví dụ ổ đĩa thiếu '\\') khiến classpath bị trỏ sai chỗ — không phải do mod trong thư mục mods/.",
+                        "Java could not find main class 'net.fabricmc.loader.impl.launch.knot.KnotClient' on the classpath. Usually caused by a missing/corrupted fabric-loader JAR or a malformed data directory path (e.g. bare drive letter without '\\') — not caused by mods in mods/.",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "1) Kiểm tra mục Cài đặt -> Thư mục lưu dữ liệu game phải là đường dẫn đầy đủ (vd: E:\\ hoặc E:\\VNData, không để E:). 2) Xóa thư mục shared\\libraries\\net\\fabricmc\\fabric-loader rồi bấm Chơi lại để launcher tải và xác minh lại JAR Fabric Loader (mod và world được giữ nguyên).",
+                        "1) Check Settings -> Game Data Folder is a full path (e.g. E:\\ or E:\\VNData, not bare E:). 2) Delete shared\\libraries\\net\\fabricmc\\fabric-loader and click Play again so the launcher re-downloads and verifies the Fabric Loader JAR (mods and worlds are kept).",
+                    ).into(),
+                    related_component: Some("Fabric Loader (KnotClient)".into()),
+                    error_code: Some("FabricKnotMissing".into()),
+                    raw_excerpt: line.clone(),
+                    stack_trace: Vec::new(),
+                },
+            );
+            continue;
+        }
+
+        // Group 1b: Registry / Worldgen / Datapack unbound values
+        if lower.contains("failed to load registries due to above errors")
+            || lower.contains("unbound values in registry")
+            || lower.contains("registry loading errors:")
+        {
+            push_unique(
+                "registry_load",
+                LogEntryExplained {
+                    timestamp: ts,
+                    severity: LogSeverity::FatalCrash,
+                    group: LogDiagnosticGroup::DependencyOrLoader,
+                    title_vi: crate::ui::tr("Lỗi nạp Registry / Dữ liệu thế giới (thiếu mod hoặc lệch datapack)", "Registry / World Data load error (missing mod or mismatched datapack)").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Khi tạo hoặc mở thế giới, Minecraft phát hiện datapack/mod tham chiếu tới registry (cấu trúc, biome...) bị thiếu do thiếu mod hoặc cài nhầm mod Fabric/Forge.",
+                        "When creating or loading a world, Minecraft found a datapack/mod referencing missing registry entries (structures, biomes, etc.) due to a missing mod or wrong loader mod.",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Kiểm tra dòng 'Unbound values in registry' bên dưới hoặc trong logs/latest.log để biết đúng mod/datapack bị thiếu hoặc sai loader.",
+                        "Check the 'Unbound values in registry' line below or in logs/latest.log to identify the missing mod/datapack or loader mismatch.",
+                    ).into(),
+                    related_component: Some("RegistryDataLoader".into()),
+                    error_code: Some("RegistryError".into()),
+                    raw_excerpt: line.clone(),
+                    stack_trace: Vec::new(),
+                },
+            );
             continue;
         }
 
@@ -428,8 +674,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
             || lower.contains("duplicate mod")
             || lower.contains("provides the same mod id")
             || (lower.contains("requires") && lower.contains("any version of") && lower.contains("mod"))
+            || (lower.contains("requires") && lower.contains("which is missing"))
+            || lower.contains("hard_dep_no_candidate")
         {
-            let sev = if non_zero_exit || lower.contains("fatal") || lower.contains("incompatible mods found") {
+            let sev = if non_zero_exit
+                || lower.contains("fatal")
+                || lower.contains("incompatible mods found")
+                || lower.contains("which is missing")
+                || lower.contains("hard_dep_no_candidate")
+            {
                 LogSeverity::FatalCrash
             } else {
                 LogSeverity::NonFatalError
@@ -437,9 +690,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
             let (title_vi, explanation_vi, suggestion_vi) = extract_mod_resolution_details(lines, idx)
                 .unwrap_or_else(|| {
                     (
-                        "Thiếu dependency, sai loader hoặc trùng mod".into(),
-                        "Bộ nạp mod báo thiếu thư viện phụ thuộc (dependency), mod dành cho loader/phiên bản khác, hoặc có 2 file cùng mod ID.".into(),
-                        "Mở tab Mod & Gói -> kiểm tra mod báo lỗi trong thông báo gốc, cài thêm dependency còn thiếu hoặc tắt/xóa bớt mod trùng.".into(),
+                        crate::ui::tr("Thiếu dependency, sai loader hoặc trùng mod", "Missing dependency, wrong loader, or duplicate mod").into(),
+                        crate::ui::tr(
+                            "Bộ nạp mod báo thiếu thư viện phụ thuộc (dependency), mod dành cho loader/phiên bản khác, hoặc có 2 file cùng mod ID.",
+                            "The mod loader reported a missing dependency library, a mod for a different loader/version, or two files sharing the same mod ID.",
+                        ).into(),
+                        crate::ui::tr(
+                            "Mở tab Mod & Gói -> kiểm tra mod báo lỗi trong thông báo gốc, cài thêm dependency còn thiếu hoặc tắt/xóa bớt mod trùng.",
+                            "Open Mods & Packs -> check the failing mod in the raw message, install the missing dependency, or disable/remove the duplicate mod.",
+                        ).into(),
                     )
                 });
             push_unique(
@@ -474,19 +733,23 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                 LogSeverity::NonFatalError
             };
             let mod_hint = extract_mod_hint(line);
-            let hint_label = mod_hint.as_deref().unwrap_or("một mod");
+            let hint_label = mod_hint.as_deref().unwrap_or(crate::ui::tr("một mod", "a mod"));
             push_unique(
                 "mixin_module",
                 LogEntryExplained {
                     timestamp: ts,
                     severity: sev,
                     group: LogDiagnosticGroup::MixinOrModuleConflict,
-                    title_vi: format!("Lỗi Mixin không khớp ABI game/loader ({})", hint_label),
-                    explanation_vi: format!(
-                        "Mod {} tiêm Mixin thất bại vì hàm/chữ ký mục tiêu trong mã Minecraft hoặc loader (NeoForge/Fabric) không tồn tại ở bản build đang chạy — đây là bất đồng ABI mod-loader, không phải lỗi Java.",
-                        hint_label
+                    title_vi: crate::ui::tr_fmt("Lỗi Mixin không khớp ABI game/loader ({mod})", "Mixin ABI mismatch with game/loader ({mod})", &[("mod", hint_label)]),
+                    explanation_vi: crate::ui::tr_fmt(
+                        "Mod {mod} tiêm Mixin thất bại vì hàm/chữ ký mục tiêu trong mã Minecraft hoặc loader (NeoForge/Fabric) không tồn tại ở bản build đang chạy — đây là bất đồng ABI mod-loader, không phải lỗi Java.",
+                        "Mod {mod} failed Mixin injection because the target method/signature in Minecraft or the loader (NeoForge/Fabric) does not exist in this build — this is a mod-loader ABI mismatch, not a Java error.",
+                        &[("mod", hint_label)],
                     ),
-                    suggestion_vi: "Kiểm tra mod và phiên bản NeoForge/Fabric đang dùng (ví dụ bản mod cũ dùng hook NeoForge đã bị gỡ ở bản mới hơn), cập nhật/gỡ mod lệch ABI rồi thử lại.".into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Kiểm tra mod và phiên bản NeoForge/Fabric đang dùng (ví dụ bản mod cũ dùng hook NeoForge đã bị gỡ ở bản mới hơn), cập nhật/gỡ mod lệch ABI rồi thử lại.",
+                        "Check the mod and NeoForge/Fabric version (e.g. an older mod using a removed hook), update or remove the mismatched mod, and retry.",
+                    ).into(),
                     related_component: mod_hint,
                     error_code: Some("MixinInvalidInjection".into()),
                     raw_excerpt: line.clone(),
@@ -507,9 +770,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                     timestamp: ts,
                     severity: sev,
                     group: LogDiagnosticGroup::MixinOrModuleConflict,
-                    title_vi: "Xung đột Mixin / Transformer hoặc Module Java".into(),
-                    explanation_vi: "Một mod không tiêm (inject) được Mixin vào mã game hoặc hai thư viện/mod xung đột package module Java (JPMS).".into(),
-                    suggestion_vi: "Xem tên mod và đường dẫn lớp trong stack trace bên dưới để cập nhật bản khớp phiên bản MC hoặc tắt thử mod gây xung đột.".into(),
+                    title_vi: crate::ui::tr("Xung đột Mixin / Transformer hoặc Module Java", "Mixin / Transformer or Java Module conflict").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Một mod không tiêm (inject) được Mixin vào mã game hoặc hai thư viện/mod xung đột package module Java (JPMS).",
+                        "A mod failed to inject a Mixin into the game, or two libraries/mods conflict on a Java module (JPMS) package.",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Xem tên mod và đường dẫn lớp trong stack trace bên dưới để cập nhật bản khớp phiên bản MC hoặc tắt thử mod gây xung đột.",
+                        "Check the mod name and class path in the stack trace below to update to a matching MC build or temporarily disable the conflicting mod.",
+                    ).into(),
                     related_component: extract_mod_hint(line),
                     error_code: if lower.contains("mixin") { Some("MixinError".into()) } else { Some("ModuleConflict".into()) },
                     raw_excerpt: line.clone(),
@@ -529,27 +798,50 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
         {
             let (code, title, expl, sug) = if lower.contains("unsupportedclassversionerror") {
                 let ver_hint = extract_class_file_java(&lower)
-                    .map(|(cf, j)| format!(" (class version {} yêu cầu Java {}+)", cf, j))
+                    .map(|(cf, j)| crate::ui::tr_fmt(
+                        " (class version {cf} yêu cầu Java {j}+)",
+                        " (class version {cf} requires Java {j}+)",
+                        &[("cf", &cf.to_string()), ("j", &j.to_string())],
+                    ))
                     .unwrap_or_default();
                 (
                     "UnsupportedClassVersionError",
-                    "Sai phiên bản Java cho game hoặc mod".to_string(),
-                    format!("Phiên bản Java đang chạy cũ hơn mức class biên dịch yêu cầu{}.", ver_hint),
-                    "Kiểm tra mục Java ở Cài đặt hoặc tắt mod yêu cầu Java cao hơn phiên bản Minecraft này.".to_string(),
+                    crate::ui::tr("Sai phiên bản Java cho game hoặc mod", "Wrong Java version for game or mod").to_string(),
+                    crate::ui::tr_fmt(
+                        "Phiên bản Java đang chạy cũ hơn mức class biên dịch yêu cầu{hint}.",
+                        "The current Java runtime is older than the compiled class requires{hint}.",
+                        &[("hint", &ver_hint)],
+                    ),
+                    crate::ui::tr(
+                        "Kiểm tra mục Java ở Cài đặt hoặc tắt mod yêu cầu Java cao hơn phiên bản Minecraft này.",
+                        "Check Java in Settings or disable the mod that requires a newer Java version.",
+                    ).to_string(),
                 )
             } else if lower.contains("vm option") {
                 (
                     "InvalidJvmFlag",
-                    "Tham số JVM không được Java hỗ trợ".to_string(),
-                    "Có cờ JVM trong cấu hình không tương thích với bản Java đang chạy (đây KHÔNG phải lỗi hỏng file Java).".into(),
-                    "Mở Trang chủ -> Nâng cao -> xóa cờ lạ ở 'Tham số JVM thêm' hoặc kiểm tra lại tùy chọn ZGC/Java.".into(),
+                    crate::ui::tr("Tham số JVM không được Java hỗ trợ", "Unsupported JVM flag").to_string(),
+                    crate::ui::tr(
+                        "Có cờ JVM trong cấu hình không tương thích với bản Java đang chạy (đây KHÔNG phải lỗi hỏng file Java).",
+                        "A configured JVM flag is incompatible with the selected Java version (this is NOT a corrupted Java installation).",
+                    ).into(),
+                    crate::ui::tr(
+                        "Mở Trang chủ -> Nâng cao -> xóa cờ lạ ở 'Tham số JVM thêm' hoặc kiểm tra lại tùy chọn ZGC/Java.",
+                        "Open Home -> Advanced -> remove unknown flags in 'Extra JVM Args' or check ZGC/Java settings.",
+                    ).into(),
                 )
             } else {
                 (
                     "OutOfMemory",
-                    "Thiếu bộ nhớ RAM cho JVM".to_string(),
-                    "JVM không cấp phát đủ RAM theo mức -Xmx hoặc hết bộ nhớ heap khi đang chạy game.".into(),
-                    "Giảm bớt RAM cấp cho game nếu vượt RAM trống của máy, hoặc tăng nhẹ -Xmx nếu dùng nhiều mod nặng và máy còn RAM.".into(),
+                    crate::ui::tr("Thiếu bộ nhớ RAM cho JVM", "JVM Out of Memory").to_string(),
+                    crate::ui::tr(
+                        "JVM không cấp phát đủ RAM theo mức -Xmx hoặc hết bộ nhớ heap khi đang chạy game.",
+                        "The JVM could not allocate enough RAM for -Xmx or ran out of heap memory while running.",
+                    ).into(),
+                    crate::ui::tr(
+                        "Giảm bớt RAM cấp cho game nếu vượt RAM trống của máy, hoặc tăng nhẹ -Xmx nếu dùng nhiều mod nặng và máy còn RAM.",
+                        "Lower allocated game RAM if it exceeds free system RAM, or slightly increase -Xmx if running heavy mods and system RAM allows.",
+                    ).into(),
                 )
             };
             push_unique(
@@ -592,12 +884,24 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
         {
             let (expl, sug) = match account_kind {
                 AccountKind::Offline => (
-                    "Tài khoản hiện tại là Offline nên dịch vụ Mojang Session/Realms trả về mã 401 (từ chối xác thực online). Điều này là bình thường nếu chỉ thông báo nền khi vào menu; game Offline vẫn chơi đơn và vào server crack/LAN được.",
-                    "Không cần sửa nếu bạn chơi Offline/LAN. Nếu muốn vào Realms hoặc server bản quyền (online-mode=true), hãy đăng nhập tài khoản Microsoft Premium ở tab Tài khoản.",
+                    crate::ui::tr(
+                        "Tài khoản hiện tại là Offline nên dịch vụ Mojang Session/Realms trả về mã 401 (từ chối xác thực online). Điều này là bình thường nếu chỉ thông báo nền khi vào menu; game Offline vẫn chơi đơn và vào server crack/LAN được.",
+                        "The current account is Offline, so Mojang Session/Realms returned HTTP 401 (online auth rejected). This is normal on the menu; Offline mode still works for singleplayer and offline/LAN servers.",
+                    ),
+                    crate::ui::tr(
+                        "Không cần sửa nếu bạn chơi Offline/LAN. Nếu muốn vào Realms hoặc server bản quyền (online-mode=true), hãy đăng nhập tài khoản Microsoft Premium ở tab Tài khoản.",
+                        "No action needed for Offline/LAN play. To join Realms or premium servers (online-mode=true), sign in with a Microsoft Premium account in Accounts.",
+                    ),
                 ),
                 AccountKind::Microsoft | AccountKind::ElyBy => (
-                    "Phiên đăng nhập (Access Token) với máy chủ xác thực / Realms bị hết hạn hoặc không hợp lệ (HTTP 401).",
-                    "Vào tab Tài khoản -> bấm làm mới / đăng nhập lại tài khoản Microsoft hoặc Ely.by rồi khởi chạy lại.",
+                    crate::ui::tr(
+                        "Phiên đăng nhập (Access Token) với máy chủ xác thực / Realms bị hết hạn hoặc không hợp lệ (HTTP 401).",
+                        "Your Access Token session with the authentication / Realms server expired or is invalid (HTTP 401).",
+                    ),
+                    crate::ui::tr(
+                        "Vào tab Tài khoản -> bấm làm mới / đăng nhập lại tài khoản Microsoft hoặc Ely.by rồi khởi chạy lại.",
+                        "Go to Accounts -> refresh or sign in again with your Microsoft or Ely.by account, then relaunch.",
+                    ),
                 ),
             };
             push_unique(
@@ -618,7 +922,7 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                         LogSeverity::Warning
                     },
                     group: LogDiagnosticGroup::AuthOrRealms,
-                    title_vi: "Thông báo xác thực 401 / Realms".into(),
+                    title_vi: crate::ui::tr("Thông báo xác thực 401 / Realms", "Authentication 401 / Realms notice").into(),
                     explanation_vi: expl.into(),
                     suggestion_vi: sug.into(),
                     related_component: Some("Mojang Session / Realms".into()),
@@ -638,9 +942,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                     timestamp: ts,
                     severity: LogSeverity::FatalCrash,
                     group: LogDiagnosticGroup::DriverNativeOrDll,
-                    title_vi: "Lỗi Driver GPU / OpenGL / Native hoặc thiếu DLL".into(),
-                    explanation_vi: "Trình điều khiển đồ họa OpenGL hoặc thư viện native (.dll) gặp sự cố truy cập bộ nhớ hoặc không tải được.".into(),
-                    suggestion_vi: "Cập nhật driver GPU (NVIDIA/AMD/Intel), đóng phần mềm overlay (RivaTuner/MSI Afterburner) hoặc kiểm tra file natives / WebView2Loader.dll.".into(),
+                    title_vi: crate::ui::tr("Lỗi Driver GPU / OpenGL / Native hoặc thiếu DLL", "GPU Driver / OpenGL / Native or missing DLL error").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Trình điều khiển đồ họa OpenGL hoặc thư viện native (.dll) gặp sự cố truy cập bộ nhớ hoặc không tải được.",
+                        "The OpenGL graphics driver or a native library (.dll) encountered a memory access error or failed to load.",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Cập nhật driver GPU (NVIDIA/AMD/Intel), đóng phần mềm overlay (RivaTuner/MSI Afterburner) hoặc kiểm tra file natives / WebView2Loader.dll.",
+                        "Update GPU drivers (NVIDIA/AMD/Intel), close overlay apps (RivaTuner/MSI Afterburner), or check natives / WebView2Loader.dll.",
+                    ).into(),
                     related_component: Some("OpenGL / Native / DLL".into()),
                     error_code: if lower.contains("65542") { Some("GLFW 65542".into()) } else { Some("NativeCrash".into()) },
                     raw_excerpt: line.clone(),
@@ -665,9 +975,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                     timestamp: ts,
                     severity: if non_zero_exit { LogSeverity::FatalCrash } else { LogSeverity::NonFatalError },
                     group: LogDiagnosticGroup::DownloadOrArchive,
-                    title_vi: "Lỗi tải file, sai hash hoặc file nén .jar/.zip bị hỏng".into(),
-                    explanation_vi: "Một file thư viện, asset hoặc mod JAR bị tải dở, sai mã SHA hoặc hỏng cấu trúc ZIP.".into(),
-                    suggestion_vi: "Kiểm tra kết nối mạng, tắt tạm VPN/chặn kết nối rồi thử tải lại file hoặc kiểm tra lại thư mục mods/libraries.".into(),
+                    title_vi: crate::ui::tr("Lỗi tải file, sai hash hoặc file nén .jar/.zip bị hỏng", "Download error, hash mismatch, or corrupted .jar/.zip").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Một file thư viện, asset hoặc mod JAR bị tải dở, sai mã SHA hoặc hỏng cấu trúc ZIP.",
+                        "A library, asset, or mod JAR was partially downloaded, failed SHA verification, or has a corrupted ZIP structure.",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Kiểm tra kết nối mạng, tắt tạm VPN/chặn kết nối rồi thử tải lại file hoặc kiểm tra lại thư mục mods/libraries.",
+                        "Check your internet connection, temporarily disable VPN/ad-blockers, and re-download or inspect mods/libraries.",
+                    ).into(),
                     related_component: extract_mod_hint(line),
                     error_code: Some("ArchiveOrDownload".into()),
                     raw_excerpt: line.clone(),
@@ -690,9 +1006,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                         LogSeverity::NonFatalError
                     },
                     group: LogDiagnosticGroup::Unrecognized,
-                    title_vi: "Thông báo lỗi chưa nằm trong mẫu nhận diện tự động".into(),
-                    explanation_vi: "Bộ phân tích giữ nguyên thông báo gốc vì chưa đủ quy tắc nhận diện chắc chắn nguyên nhân của dòng này (không tự đoán).".into(),
-                    suggestion_vi: "Xem nguyên văn dòng log và stack trace bên dưới, hoặc dùng 'Xuất báo cáo hỗ trợ' để đối chiếu.".into(),
+                    title_vi: crate::ui::tr("Thông báo lỗi chưa nằm trong mẫu nhận diện tự động", "Unrecognized error message (not in auto-diagnostic patterns)").into(),
+                    explanation_vi: crate::ui::tr(
+                        "Bộ phân tích giữ nguyên thông báo gốc vì chưa đủ quy tắc nhận diện chắc chắn nguyên nhân của dòng này (không tự đoán).",
+                        "The analyzer kept the raw message verbatim because there are not enough rules to diagnose this line with certainty (no guessing).",
+                    ).into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Xem nguyên văn dòng log và stack trace bên dưới, hoặc dùng 'Xuất báo cáo hỗ trợ' để đối chiếu.",
+                        "Inspect the raw log line and stack trace below, or use 'Export Support Report' for comparison.",
+                    ).into(),
                     related_component: extract_mod_hint(line),
                     error_code: None,
                     raw_excerpt: line.clone(),
@@ -717,12 +1039,22 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                 .cloned()
                 .unwrap_or_else(|| format!("Exit code: {} ({})", exit_code.map(|c| c.to_string()).unwrap_or_else(|| hex_code.clone()), hex_code));
             let expl = if has_hs_err {
-                format!("{} Kiểm tra file hs_err_pid / frame lỗi ở nhật ký gốc bên dưới.", native_desc)
-            } else {
-                format!(
-                    "{} Log không có file hs_err_pid*.log hay stack trace native đi kèm nên NGUYÊN NHÂN CỤ THỂ CHƯA XÁC ĐỊNH ĐƯỢC (không kết luận do hỏng Java, mod hay thông báo 401/Realms).",
-                    native_desc
+                crate::ui::tr_fmt(
+                    "{desc} Kiểm tra file hs_err_pid / frame lỗi ở nhật ký gốc bên dưới.",
+                    "{desc} Check the hs_err_pid file / failing frame in the raw log below.",
+                    &[("desc", native_desc)],
                 )
+            } else {
+                crate::ui::tr_fmt(
+                    "{desc} Log không có file hs_err_pid*.log hay stack trace native đi kèm nên NGUYÊN NHÂN CỤ THỂ CHƯA XÁC ĐỊNH ĐƯỢC (không kết luận do hỏng Java, mod hay thông báo 401/Realms).",
+                    "{desc} No hs_err_pid*.log or native stack trace was found, so the EXACT CAUSE IS UNKNOWN (do not assume Java corruption, mods, or 401/Realms notices).",
+                    &[("desc", native_desc)],
+                )
+            };
+            let suffix = if has_hs_err {
+                ""
+            } else {
+                crate::ui::tr(" — nguyên nhân chưa xác định", " — unknown cause")
             };
             findings.insert(
                 0,
@@ -730,13 +1062,16 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                     timestamp: lines.iter().rev().find_map(|l| extract_timestamp(l)),
                     severity: LogSeverity::FatalCrash,
                     group: LogDiagnosticGroup::DriverNativeOrDll,
-                    title_vi: format!(
-                        "Crash Native Windows ({}){}",
-                        hex_code,
-                        if has_hs_err { "" } else { " — nguyên nhân chưa xác định" }
+                    title_vi: crate::ui::tr_fmt(
+                        "Crash Native Windows ({code}){suffix}",
+                        "Windows Native Crash ({code}){suffix}",
+                        &[("code", hex_code), ("suffix", suffix)],
                     ),
                     explanation_vi: expl,
-                    suggestion_vi: "Kiểm tra Windows Event Viewer (Application 1000/1001) hoặc WER Report.wer để xem Faulting module (ví dụ jvm.dll, nvoglv64.dll); thử chạy lại để kiểm tra lỗi có tái hiện hay chỉ xảy ra đơn lẻ và dùng 'Xuất báo cáo hỗ trợ'.".into(),
+                    suggestion_vi: crate::ui::tr(
+                        "Kiểm tra Windows Event Viewer (Application 1000/1001) hoặc WER Report.wer để xem Faulting module (ví dụ jvm.dll, nvoglv64.dll); thử chạy lại để kiểm tra lỗi có tái hiện hay chỉ xảy ra đơn lẻ và dùng 'Xuất báo cáo hỗ trợ'.",
+                        "Check Windows Event Viewer (Application 1000/1001) or WER Report.wer for the Faulting module (e.g. jvm.dll, nvoglv64.dll); retry to see if reproducible and use 'Export Support Report'.",
+                    ).into(),
                     related_component: Some("Windows Native / JVM".into()),
                     error_code: Some(hex_code.clone()),
                     raw_excerpt: raw_tail,
@@ -771,9 +1106,15 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                 timestamp: extract_timestamp(info_line),
                 severity: LogSeverity::Info,
                 group: LogDiagnosticGroup::Unrecognized,
-                title_vi: "Nhật ký thông tin hoạt động bình thường (INFO)".into(),
-                explanation_vi: "Phiên bản game đang ghi nhận các dòng INFO chuẩn; chưa phát hiện cảnh báo hay lỗi trong nhật ký hiện tại.".into(),
-                suggestion_vi: "Không cần xử lý thêm nếu game đang vào menu hoặc thế giới bình thường.".into(),
+                title_vi: crate::ui::tr("Nhật ký thông tin hoạt động bình thường (INFO)", "Normal operational log (INFO)").into(),
+                explanation_vi: crate::ui::tr(
+                    "Phiên bản game đang ghi nhận các dòng INFO chuẩn; chưa phát hiện cảnh báo hay lỗi trong nhật ký hiện tại.",
+                    "The game is logging standard INFO lines; no warnings or errors were detected in the current log.",
+                ).into(),
+                suggestion_vi: crate::ui::tr(
+                    "Không cần xử lý thêm nếu game đang vào menu hoặc thế giới bình thường.",
+                    "No action needed if the game reaches the menu or world normally.",
+                ).into(),
                 related_component: Some("Minecraft Runtime".into()),
                 error_code: None,
                 raw_excerpt: info_line.clone(),
@@ -785,7 +1126,7 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
     let fatal_sig = native_exit_info.is_some()
         || lines.iter().any(|l| {
             let low = l.to_lowercase();
-            low.contains("minecraft crash report")
+            (low.contains("minecraft crash report") && !low.contains("splashprogress"))
                 || low.contains("a fatal error has been detected by the java runtime")
                 || low.contains("exception_access_violation")
                 || low.contains("hs_err_pid")
@@ -800,20 +1141,23 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
     let insufficient_evidence = crashed && !has_specific_diagnostic;
 
     let headline_vi = if lines.is_empty() && exit_code.is_none() {
-        "Chưa có nhật ký phiên chạy.".to_string()
+        crate::ui::tr("Chưa có nhật ký phiên chạy.", "No session log yet.").to_string()
     } else if !crashed && findings.iter().any(|f| f.severity != LogSeverity::Info) {
         let non_info_count = findings.iter().filter(|f| f.severity != LogSeverity::Info).count();
-        format!(
-            "Game không ghi nhận thoát lỗi (mã thoát {}). Có {} dòng ERROR/cảnh báo không làm sập game — không kết luận game crash chỉ từ chữ ERROR.",
-            exit_code.map(|c| c.to_string()).unwrap_or_else(|| "đang chạy/0".into()),
-            non_info_count
+        let exit_str = exit_code.map(|c| c.to_string()).unwrap_or_else(|| crate::ui::tr("đang chạy/0", "running/0").into());
+        crate::ui::tr_fmt(
+            "Game không ghi nhận thoát lỗi (mã thoát {code}). Có {count} dòng ERROR/cảnh báo không làm sập game — không kết luận game crash chỉ từ chữ ERROR.",
+            "Game did not exit with a crash (exit code {code}). Found {count} non-fatal ERROR/warning line(s) — do not assume a crash solely from ERROR text.",
+            &[("code", &exit_str), ("count", &non_info_count.to_string())],
         )
     } else if !crashed {
-        "Không phát hiện dấu hiệu crash. Log đang ở trạng thái bình thường.".to_string()
+        crate::ui::tr("Không phát hiện dấu hiệu crash. Log đang ở trạng thái bình thường.", "No crash detected. Logs look normal.").to_string()
     } else if insufficient_evidence {
-        format!(
-            "Chưa đủ thông tin để xác định chắc chắn nguyên nhân crash (mã thoát {}). Bấm 'Xuất báo cáo hỗ trợ' để gom nhật ký gốc cuối, file crash-reports và hs_err nếu có.",
-            exit_code.map(|c| c.to_string()).unwrap_or_else(|| "không rõ".into())
+        let exit_str = exit_code.map(|c| c.to_string()).unwrap_or_else(|| crate::ui::tr("không rõ", "unknown").into());
+        crate::ui::tr_fmt(
+            "Chưa đủ thông tin để xác định chắc chắn nguyên nhân crash (mã thoát {code}). Bấm 'Xuất báo cáo hỗ trợ' để gom nhật ký gốc cuối, file crash-reports và hs_err nếu có.",
+            "Insufficient evidence to pinpoint crash cause (exit code {code}). Click 'Export Support Report' to collect recent raw logs, crash-reports, and hs_err if present.",
+            &[("code", &exit_str)],
         )
     } else {
         let mut main_titles: Vec<&str> = findings
@@ -830,10 +1174,11 @@ pub fn analyze_logs(lines: &[String], exit_code: Option<i32>, account_kind: &Acc
                 .map(|f| f.title_vi.as_str())
                 .collect();
         }
-        format!(
-            "Game đã kết thúc bất thường (mã thoát {}). Nhóm phát hiện: {}.",
-            exit_code.map(|c| c.to_string()).unwrap_or_else(|| "không rõ".into()),
-            main_titles.join(" · ")
+        let exit_str = exit_code.map(|c| c.to_string()).unwrap_or_else(|| crate::ui::tr("không rõ", "unknown").into());
+        crate::ui::tr_fmt(
+            "Game đã kết thúc bất thường (mã thoát {code}). Nhóm phát hiện: {titles}.",
+            "Game exited abnormally (exit code {code}). Detected: {titles}.",
+            &[("code", &exit_str), ("titles", &main_titles.join(" · "))],
         )
     };
 
@@ -999,49 +1344,55 @@ pub fn build_support_report_with_integrity(
 ) -> String {
     let summary = analyze_logs(raw_lines, exit_code, account_kind);
     let mut report = String::new();
-    report.push_str(&format!("=== BÁO CÁO HỖ TRỢ VN LAUNCHER v{} ===\n", APP_VERSION));
-    report.push_str(&format!("Hệ điều hành: {} ({})\n", std::env::consts::OS, std::env::consts::ARCH));
+    report.push_str(&format!("=== {} v{} ===\n", crate::ui::tr("BÁO CÁO HỖ TRỢ VN LAUNCHER", "VN LAUNCHER SUPPORT REPORT"), APP_VERSION));
+    report.push_str(&format!("{}: {} ({})\n", crate::ui::tr("Hệ điều hành", "OS"), std::env::consts::OS, std::env::consts::ARCH));
     report.push_str(&format!("Instance: {} (ID: {})\n", inst.name, inst.id));
     report.push_str(&format!(
         "Minecraft: {} | Loader: {} ({})\n",
         inst.mc_version,
         inst.loader.label(),
-        if loader_version.is_empty() { "mặc định" } else { loader_version }
+        if loader_version.is_empty() { crate::ui::tr("mặc định", "default") } else { loader_version }
     ));
     report.push_str(&format!("Java: {}\n", java_desc));
     if let Some(note) = integrity_note {
-        report.push_str(&format!("Trạng thái bộ mod tối ưu: {}\n", note));
+        report.push_str(&format!("{}: {}\n", crate::ui::tr("Trạng thái bộ mod tối ưu", "Optimizer pack status"), note));
     }
-    report.push_str(&format!("Loại tài khoản: {}\n", match account_kind {
+    report.push_str(&format!("{}: {}\n", crate::ui::tr("Loại tài khoản", "Account type"), match account_kind {
         AccountKind::Offline => "Offline",
         AccountKind::Microsoft => "Microsoft",
         AccountKind::ElyBy => "Ely.by",
     }));
     report.push_str(&format!(
-        "Mã thoát (Exit code): {}\n\n",
-        exit_code.map(|c| c.to_string()).unwrap_or_else(|| "Chưa có / Đang chạy".into())
+        "{}: {}\n\n",
+        crate::ui::tr("Mã thoát (Exit code)", "Exit code"),
+        exit_code.map(|c| c.to_string()).unwrap_or_else(|| crate::ui::tr("Chưa có / Đang chạy", "None / Running").into())
     ));
 
-    report.push_str("--- TÓM TẮT CHẨN ĐOÁN TIẾNG VIỆT ---\n");
+    report.push_str(&format!("--- {} ---\n", crate::ui::tr("TÓM TẮT CHẨN ĐOÁN TIẾNG VIỆT", "DIAGNOSTIC SUMMARY")));
     report.push_str(&format!("{}\n", summary.headline_vi));
     for f in &summary.findings {
         report.push_str(&format!(
-            "* [{}] {}{}{}\n  Giải thích: {}\n  Hướng xử lý: {}\n",
+            "* [{}] {}{}{}\n  {}: {}\n  {}: {}\n",
             f.severity.label(),
             f.title_vi,
-            f.error_code.as_deref().map(|c| format!(" [Mã: {}]", c)).unwrap_or_default(),
+            f.error_code.as_deref().map(|c| format!(" [{}: {}]", crate::ui::tr("Mã", "Code"), c)).unwrap_or_default(),
             f.related_component.as_deref().map(|m| format!(" ({})", m)).unwrap_or_default(),
+            crate::ui::tr("Giải thích", "Explanation"),
             f.explanation_vi,
+            crate::ui::tr("Hướng xử lý", "Suggestion"),
             f.suggestion_vi,
         ));
+        if f.group == LogDiagnosticGroup::Unrecognized && !f.raw_excerpt.trim().is_empty() {
+            report.push_str(&format!("  {}: {}\n", crate::ui::tr("Dòng log", "Log line"), redact_sensitive_text(f.raw_excerpt.trim())));
+        }
     }
 
-    report.push_str(&format!("\n--- DANH SÁCH MOD ({}) ---\n", mods.len()));
+    report.push_str(&format!("\n--- {} ({}) ---\n", crate::ui::tr("DANH SÁCH MOD", "MOD LIST"), mods.len()));
     if mods.is_empty() {
-        report.push_str("(Không có mod cài trong thư mục mods/)\n");
+        report.push_str(&format!("({})\n", crate::ui::tr("Không có mod cài trong thư mục mods/", "No mods installed in mods/")));
     } else {
         for m in mods {
-            let st = if m.enabled { "BẬT" } else { "TẮT" };
+            let st = if m.enabled { crate::ui::tr("BẬT", "ON") } else { crate::ui::tr("TẮT", "OFF") };
             let meta = m
                 .mod_id
                 .as_deref()
@@ -1051,7 +1402,12 @@ pub fn build_support_report_with_integrity(
         }
     }
 
-    report.push_str(&format!("\n--- NHẬT KÝ GỐC ĐÃ CHE DỮ LIỆU NHẠY CẢM ({} dòng) ---\n", raw_lines.len()));
+    report.push_str(&format!(
+        "\n--- {} ({} {}) ---\n",
+        crate::ui::tr("NHẬT KÝ GỐC ĐÃ CHE DỮ LIỆU NHẠY CẢM", "REDACTED RAW LOG"),
+        raw_lines.len(),
+        crate::ui::tr("dòng", "lines")
+    ));
     if !raw_lines.is_empty() {
         report.push_str(&redact_sensitive_text(&raw_lines.join("\n")));
         report.push('\n');
@@ -1128,7 +1484,7 @@ mod tests {
         assert!(!report.contains("secret_at"));
         assert!(!report.contains("secret_rt"));
         assert!(report.contains("Normal tiếng Việt + 日本語 log line preserved verbatim"));
-        assert!(report.contains("BÁO CÁO HỖ TRỢ VN LAUNCHER v2.6.0"));
+        assert!(report.contains("BÁO CÁO HỖ TRỢ VN LAUNCHER v2.6.1"));
     }
 
     #[test]
@@ -1404,5 +1760,190 @@ mod tests {
         let real_mixin = vec!["MixinApplyError: Mixin config bad.mixins.json conflict failed during apply".to_string()];
         let diag_real = analyze_logs(&real_mixin, Some(1), &AccountKind::Offline);
         assert!(diag_real.findings.iter().any(|f| f.group == LogDiagnosticGroup::MixinOrModuleConflict));
+    }
+
+    #[test]
+    fn test_forge_registry_error_and_unrecognized_report_shows_raw_line() {
+        let lines = vec![
+            "[17:46:19] [pool-4-thread-1/WARN] [mixin/]: Method overwrite conflict for m_6104_ in embeddium.mixins.json:features.options.render_layers.LeavesBlockMixin from mod (unknown), previously written by me.srrapero720.chloride.mixins.impl.leaves_culling.LeavesBlockMixin. Skipping method.".to_string(),
+            "java.lang.IllegalStateException: Failed to load registries due to above errors".to_string(),
+            "\tat net.minecraft.resources.RegistryDataLoader.m_247207_(RegistryDataLoader.java:77) ~[client-1.20.1.jar:?] {re:mixin,re:classloading,pl:mixin:APP:lithostitched.mixins.json:common.RegistryDataLoaderMixin from mod (unknown),pl:mixin:A}".to_string(),
+            "[17:46:22] [Render thread/ERROR] [CustomMod/]: Custom glitch line alpha_991".to_string(),
+        ];
+        let diag = analyze_logs(&lines, Some(-1), &AccountKind::Offline);
+        assert!(diag.crashed);
+        assert!(
+            diag.findings.iter().any(|f| f.error_code.as_deref() == Some("RegistryError")),
+            "Expected RegistryError finding, got {:?}",
+            diag.findings
+        );
+        assert!(
+            !diag.findings.iter().any(|f| f.group == LogDiagnosticGroup::MixinOrModuleConflict),
+            "Forge Skipping method WARN + {{re:mixin}} must NOT falsely trigger MixinError: {:?}",
+            diag.findings
+        );
+
+        let inst = InstanceConfig::new("ForgePack", "1.20.1", crate::config::ModLoader::Forge);
+        let report = build_support_report(&inst, "47.4.28", "Java 17", Some(-1), &AccountKind::Offline, &[], &lines);
+        assert!(report.contains("RegistryError"));
+        assert!(report.contains("Dòng log: [17:46:22] [Render thread/ERROR] [CustomMod/]: Custom glitch line alpha_991"));
+    }
+
+    #[test]
+    fn test_log01_appleskin_missing_fabric_api_not_misdiagnosed_as_version_conflict() {
+        // Real Fabric Loader missing-dependency format for AppleSkin missing fabric-api
+        let lines = vec![
+            "[10:12:04] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.20.1".to_string(),
+            "[10:12:04] [main/WARN]: Mod resolution failed".to_string(),
+            "[10:12:04] [main/INFO]: Immediate reason: [HARD_DEP appleskin 3.0.10+mc26.3 {depends fabric-api @ [*]}, HARD_DEP_NO_CANDIDATE fabric-api @ [*], ROOT_FORCELOAD_SINGLE appleskin 3.0.10+mc26.3]".to_string(),
+            "[10:12:04] [main/INFO]: Reason: [HARD_DEP_NO_CANDIDATE fabric-api @ [*]]".to_string(),
+            "[10:12:04] [main/ERROR]: Incompatible mods found!".to_string(),
+            "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".to_string(),
+            "\t - Mod 'AppleSkin' (appleskin) 3.0.10+mc26.3 requires any version of fabric-api, which is missing!".to_string(),
+        ];
+        let diag = analyze_logs(&lines, Some(1), &AccountKind::Offline);
+        assert!(diag.crashed);
+        let mod_res = diag
+            .findings
+            .iter()
+            .find(|f| f.group == LogDiagnosticGroup::DependencyOrLoader)
+            .expect("Expected DependencyOrLoader finding for missing fabric-api");
+        assert_eq!(mod_res.severity, LogSeverity::FatalCrash);
+        assert!(
+            mod_res.title_vi.contains("Thiếu Fabric API phù hợp (bắt buộc bởi"),
+            "Title must clearly state missing Fabric API required by AppleSkin: {}",
+            mod_res.title_vi
+        );
+        assert!(
+            mod_res.title_vi.contains("AppleSkin") || mod_res.title_vi.contains("appleskin"),
+            "Title should mention AppleSkin: {}",
+            mod_res.title_vi
+        );
+        assert!(
+            !mod_res.explanation_vi.contains("Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường."),
+            "Must NOT claim version conflict when dependency is missing: {}",
+            mod_res.explanation_vi
+        );
+        assert!(
+            !mod_res.explanation_vi.contains("xung đột ràng buộc hai chiều"),
+            "Must NOT claim bidirectional conflict on missing dependency: {}",
+            mod_res.explanation_vi
+        );
+        assert!(
+            mod_res.explanation_vi.contains("fabric-api") && mod_res.explanation_vi.contains("HARD_DEP_NO_CANDIDATE"),
+            "Explanation must preserve missing fabric-api details: {}",
+            mod_res.explanation_vi
+        );
+        assert!(
+            mod_res.suggestion_vi.contains("Fabric API"),
+            "Suggestion must guide installing Fabric API: {}",
+            mod_res.suggestion_vi
+        );
+
+        // Also test missing-dependency line without HARD_DEP trace lines
+        let lines_plain = vec![
+            "[10:15:00] [main/ERROR]: Incompatible mods found!".to_string(),
+            "\t - Mod 'More Culling' (moreculling) 1.9.1 requires version 26.3.161 or later of mod 'Cloth Config' (cloth-config), which is missing!".to_string(),
+        ];
+        let diag_plain = analyze_logs(&lines_plain, Some(1), &AccountKind::Offline);
+        let finding_plain = diag_plain
+            .findings
+            .iter()
+            .find(|f| f.group == LogDiagnosticGroup::DependencyOrLoader)
+            .unwrap();
+        assert!(
+            !finding_plain.explanation_vi.contains("Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường."),
+            "Plain missing dependency must not claim version conflict: {}",
+            finding_plain.explanation_vi
+        );
+        assert!(finding_plain.title_vi.contains("Thiếu dependency"), "Got: {}", finding_plain.title_vi);
+
+        // 3. AppleSkin missing fabric-api WITHOUT HARD_DEP_NO_CANDIDATE (regression check for clean_low offset + non-ASCII mod name)
+        let lines_no_trace = vec![
+            "[10:20:00] [main/ERROR]: Incompatible mods found!".to_string(),
+            "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".to_string(),
+            "\t - Mod 'AppleSkin Tiếng Việt' (appleskin) 3.0.10+mc26.3 requires any version of fabric-api, which is missing!".to_string(),
+        ];
+        let diag_no_trace = analyze_logs(&lines_no_trace, Some(1), &AccountKind::Offline);
+        let f_no_trace = diag_no_trace
+            .findings
+            .iter()
+            .find(|f| f.group == LogDiagnosticGroup::DependencyOrLoader)
+            .unwrap();
+        assert!(
+            f_no_trace.title_vi.contains("Thiếu Fabric API phù hợp (bắt buộc bởi")
+                && f_no_trace.title_vi.contains("AppleSkin Tiếng Việt"),
+            "Must extract full Unicode requirer & fabric-api without byte-offset shift: {}",
+            f_no_trace.title_vi
+        );
+        assert!(
+            !f_no_trace.title_vi.contains("3.0.10+mc26.3 r"),
+            "Must not leak ' r' from shifted slice: {}",
+            f_no_trace.title_vi
+        );
+        assert!(
+            !f_no_trace.explanation_vi.contains("Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường."),
+            "Got: {}",
+            f_no_trace.explanation_vi
+        );
+    }
+
+    #[test]
+    fn test_log01_iris_missing_sodium_not_misdiagnosed_as_sodium_iris_version_conflict() {
+        let lines = vec![
+            "[10:30:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.20.1".to_string(),
+            "[10:30:00] [main/WARN]: Mod resolution failed".to_string(),
+            "[10:30:00] [main/INFO]: Immediate reason: [HARD_DEP iris 1.11.7+mc26.3 {depends sodium @ [0.9.x]}, HARD_DEP_NO_CANDIDATE sodium @ [0.9.x], ROOT_FORCELOAD_SINGLE iris 1.11.7+mc26.3]".to_string(),
+            "[10:30:00] [main/INFO]: Reason: [HARD_DEP_NO_CANDIDATE sodium @ [0.9.x]]".to_string(),
+            "[10:30:00] [main/ERROR]: Incompatible mods found!".to_string(),
+            "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".to_string(),
+            "\t - Mod 'Iris' (iris) 1.11.7+mc26.3 requires version 0.9.x of mod 'Sodium' (sodium), which is missing!".to_string(),
+        ];
+        let diag = analyze_logs(&lines, Some(1), &AccountKind::Offline);
+        assert!(diag.crashed);
+        let mod_res = diag
+            .findings
+            .iter()
+            .find(|f| f.group == LogDiagnosticGroup::DependencyOrLoader)
+            .expect("Expected DependencyOrLoader finding for Iris missing Sodium");
+        assert!(
+            !mod_res.title_vi.contains("Xung đột phiên bản Sodium và Iris Shaders"),
+            "Iris missing Sodium must NOT report Sodium/Iris version conflict: {}",
+            mod_res.title_vi
+        );
+        assert!(
+            mod_res.title_vi.contains("Thiếu dependency 'sodium'") && mod_res.title_vi.contains("Iris"),
+            "Title must state missing sodium required by Iris: {}",
+            mod_res.title_vi
+        );
+        assert!(
+            !mod_res.explanation_vi.contains("Đây là xung đột phiên bản cụ thể, không phải thiếu file mod thông thường."),
+            "Must NOT emit version-conflict disclaimer when Sodium file is simply missing: {}",
+            mod_res.explanation_vi
+        );
+        assert!(
+            mod_res.explanation_vi.contains("thiếu file mod/thư viện phụ thuộc bắt buộc"),
+            "Got: {}",
+            mod_res.explanation_vi
+        );
+    }
+
+    #[test]
+    fn test_fabric_knot_client_class_not_found_diagnosed_in_vietnamese() {
+        let lines = vec![
+            "Error: Could not find or load main class net.fabricmc.loader.impl.launch.knot.KnotClient".to_string(),
+            "Caused by: java.lang.ClassNotFoundException: net.fabricmc.loader.impl.launch.knot.KnotClient".to_string(),
+        ];
+        let diag = analyze_logs(&lines, Some(1), &AccountKind::Offline);
+        assert!(diag.crashed);
+        let finding = diag
+            .findings
+            .iter()
+            .find(|f| f.error_code.as_deref() == Some("FabricKnotMissing"))
+            .expect("Expected FabricKnotMissing finding");
+        assert_eq!(finding.group, LogDiagnosticGroup::DependencyOrLoader);
+        assert!(finding.title_vi.contains("Fabric Loader (KnotClient)"));
+        assert!(finding.explanation_vi.contains("classpath"));
+        assert!(finding.suggestion_vi.contains("fabric-loader"));
     }
 }

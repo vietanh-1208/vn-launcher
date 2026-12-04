@@ -13,7 +13,7 @@ use std::time::Duration;
 impl crate::App {
     pub(crate) fn worlds_tab(&mut self, ui: &mut egui::Ui) {
         let Some(inst) = self.selected() else {
-            hint(ui, "Hãy tạo một phiên bản game trước.");
+            hint(ui, tr("Hãy tạo một phiên bản game trước.", "Please create a game instance first."));
             return;
         };
         let gd = self.game_dir(&inst.id);
@@ -22,22 +22,22 @@ impl crate::App {
         let busy = self.busy.load(Ordering::SeqCst);
 
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    title(ui, &format!("Thế giới & Sao lưu — {}", inst.name));
-                    hint(ui, "Sao lưu nhanh thế giới thành file .zip để tránh mất map khi cài hoặc thử mod mới.");
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(btn_soft("📁 Mở thư mục Backups")).clicked() {
-                        self.open_folder(backups_dir.clone());
-                    }
-                    if ui.add(btn_soft("📂 Mở thư mục saves")).clicked() {
-                        self.open_folder(saves_dir.clone());
-                    }
-                    if ui.add(btn_soft("🔄 Làm mới")).clicked() {
-                        self.worlds_needs_refresh = true;
-                    }
-                });
+            title(ui, &tr_fmt("Thế giới & Sao lưu — {name}", "Worlds & Backups — {name}", &[("name", &inst.name)]));
+            hint(ui, tr(
+                "Sao lưu nhanh thế giới thành file .zip để tránh mất map khi cài hoặc thử mod mới.",
+                "Quickly back up your world to a .zip file to avoid losing maps when installing or testing new mods.",
+            ));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(btn_soft(tr("🔄 Làm mới", "🔄 Refresh"))).clicked() {
+                    self.worlds_needs_refresh = true;
+                }
+                if ui.add(btn_soft(tr("📂 Mở thư mục saves", "📂 Open saves folder"))).clicked() {
+                    self.open_folder(saves_dir.clone());
+                }
+                if ui.add(btn_soft(tr("📁 Mở thư mục Backups", "📁 Open Backups folder"))).clicked() {
+                    self.open_folder(backups_dir.clone());
+                }
             });
         });
         ui.add_space(12.0);
@@ -63,7 +63,10 @@ impl crate::App {
 
         if worlds.is_empty() {
             card(ui, |ui| {
-                hint(ui, "Chưa có thế giới nào trong phiên bản này. Vào game tạo một thế giới chơi đơn rồi quay lại đây để sao lưu 1 chạm!");
+                hint(ui, tr(
+                    "Chưa có thế giới nào trong phiên bản này. Vào game tạo một thế giới chơi đơn rồi quay lại đây để sao lưu 1 chạm!",
+                    "No worlds found in this instance yet. Launch the game to create a singleplayer world, then return here for 1-click backup!",
+                ));
             });
             return;
         }
@@ -72,22 +75,46 @@ impl crate::App {
         let mut open_req: Option<PathBuf> = None;
         for (name, path, bytes) in worlds {
             let mb = bytes as f64 / (1024.0 * 1024.0);
+            let mb_str = format!("{:.1}", mb);
+            let size_label = tr_fmt("Dung lượng: {mb} MB", "Size: {mb} MB", &[("mb", &mb_str)]);
             card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let p = pal();
-                        ui.label(RichText::new(&name).size(15.5).strong().color(p.text));
-                        ui.label(RichText::new(format!("Dung lượng: {:.1} MB", mb)).size(12.0).color(p.muted));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(btn_soft("📂 Mở thư mục")).clicked() {
-                            open_req = Some(path.clone());
-                        }
-                        if ui.add_enabled(!busy, btn_primary("💾 Sao lưu (.zip)")).clicked() {
+                let avail = ui.available_width();
+                if avail < 520.0 {
+                    let p = pal();
+                    ui.label(RichText::new(&name).size(15.5).strong().color(p.text));
+                    ui.label(RichText::new(&size_label).size(12.0).color(p.muted));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!busy, btn_primary(tr("💾 Sao lưu (.zip)", "💾 Backup (.zip)"))).clicked() {
                             backup_req = Some((name.clone(), path.clone()));
                         }
+                        if ui.add(btn_soft(tr("📂 Mở thư mục", "📂 Open folder"))).clicked() {
+                            open_req = Some(path.clone());
+                        }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        let text_w = (avail - 280.0).max(160.0);
+                        ui.allocate_ui_with_layout(
+                            egui::Vec2::new(text_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(text_w);
+                                let p = pal();
+                                ui.add(egui::Label::new(RichText::new(&name).size(15.5).strong().color(p.text)).truncate());
+                                ui.label(RichText::new(&size_label).size(12.0).color(p.muted));
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(btn_soft(tr("📂 Mở thư mục", "📂 Open folder"))).clicked() {
+                                open_req = Some(path.clone());
+                            }
+                            if ui.add_enabled(!busy, btn_primary(tr("💾 Sao lưu (.zip)", "💾 Backup (.zip)"))).clicked() {
+                                backup_req = Some((name.clone(), path.clone()));
+                            }
+                        });
+                    });
+                }
             });
             ui.add_space(8.0);
         }
@@ -103,12 +130,21 @@ impl crate::App {
             let status = Arc::clone(&self.status);
             busy_flag.store(true, Ordering::SeqCst);
             if let Ok(mut s) = status.lock() {
-                *s = format!("Đang nén sao lưu thế giới {}...", name);
+                *s = encode_msg("Đang nén sao lưu thế giới {name}...", "Compressing backup for world {name}...", &[("name", &name)]);
             }
             thread::spawn(move || {
+                let zip_name = dest_zip.file_name().unwrap_or_default().to_string_lossy().to_string();
                 let msg = match optimizer::backup_world_zip(&world_path, &dest_zip) {
-                    Ok(_) => format!("✓ Đã sao lưu thế giới \"{}\" vào backups/{}", name, dest_zip.file_name().unwrap_or_default().to_string_lossy()),
-                    Err(e) => format!("Lỗi sao lưu {}: {}", name, e),
+                    Ok(_) => encode_msg(
+                        "✓ Đã sao lưu thế giới \"{name}\" vào backups/{zip}",
+                        "✓ Backed up world \"{name}\" to backups/{zip}",
+                        &[("name", &name), ("zip", &zip_name)],
+                    ),
+                    Err(e) => encode_msg(
+                        "Lỗi sao lưu {name}: {err}",
+                        "Backup error for {name}: {err}",
+                        &[("name", &name), ("err", &e.to_string())],
+                    ),
                 };
                 if let Ok(mut s) = status.lock() {
                     *s = msg;
@@ -122,9 +158,9 @@ impl crate::App {
     pub(crate) fn servers_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                title(ui, "Thêm máy chủ");
+                title(ui, tr("Thêm máy chủ", "Add server"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(btn_soft("🔄 Kiểm tra Online / Ping")).clicked() {
+                    if ui.add(btn_soft(tr("🔄 Kiểm tra Online / Ping", "🔄 Check Online / Ping"))).clicked() {
                         let list = self.config.saved_servers.clone();
                         let pings = Arc::clone(&self.server_pings);
                         thread::spawn(move || {
@@ -155,16 +191,19 @@ impl crate::App {
                 });
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_server_name).desired_width(180.0).hint_text("Tên gợi nhớ"));
-                ui.add(egui::TextEdit::singleline(&mut self.new_server_addr).desired_width(240.0).hint_text("Địa chỉ IP, vd: play.server.vn"));
-                if ui.add(btn_primary("Lưu")).clicked() && !self.new_server_addr.trim().is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_server_name).desired_width(180.0).hint_text(tr("Tên gợi nhớ", "Display name")));
+                ui.add(egui::TextEdit::singleline(&mut self.new_server_addr).desired_width(240.0).hint_text(tr("Địa chỉ IP, vd: play.server.vn", "IP address, e.g. play.server.vn")));
+                if ui.add(btn_primary(tr("Lưu", "Save"))).clicked() && !self.new_server_addr.trim().is_empty() {
                     let addr = self.new_server_addr.trim().to_string();
                     if crate::branding::is_pinned_server_address(&addr) {
-                        self.set_status(format!(
-                            "Máy chủ {} ({}) đã được ghim cố định ở đầu danh sách.",
-                            crate::branding::pinned_server_name(),
-                            crate::branding::pinned_server_address()
+                        self.set_status(encode_msg(
+                            "Máy chủ {name} ({addr}) đã được ghim cố định ở đầu danh sách.",
+                            "Server {name} ({addr}) is already pinned at the top of the list.",
+                            &[
+                                ("name", &crate::branding::pinned_server_name()),
+                                ("addr", &crate::branding::pinned_server_address()),
+                            ],
                         ));
                     } else {
                         let name = if self.new_server_name.trim().is_empty() { addr.clone() } else { self.new_server_name.trim().to_string() };
@@ -177,7 +216,10 @@ impl crate::App {
                 }
             });
             ui.add_space(4.0);
-            hint(ui, "Tài khoản Offline chỉ vào được server cho phép chơi không bản quyền (online-mode=false). Tài khoản Microsoft vào được mọi server.");
+            hint(ui, tr(
+                "Tài khoản Offline chỉ vào được server cho phép chơi không bản quyền (online-mode=false). Tài khoản Microsoft vào được mọi server.",
+                "Offline accounts can only join cracked/offline servers (online-mode=false). Microsoft accounts can join any server.",
+            ));
         });
         ui.add_space(12.0);
 
@@ -195,13 +237,13 @@ impl crate::App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&s.name).size(15.0).strong().color(p.text));
                             if is_pinned {
-                                pill(ui, "Ghim cố định");
+                                pill(ui, tr("Ghim cố định", "Pinned"));
                             }
                             if let Some(ping_opt) = ping_map.get(&s.address) {
                                 match ping_opt {
-                                    Some(ms) => pill(ui, &format!("Online · {} ms", ms)),
+                                    Some(ms) => pill(ui, &tr_fmt("Online · {ms} ms", "Online · {ms} ms", &[("ms", &ms.to_string())])),
                                     None => {
-                                        ui.label(RichText::new("Offline / Không phản hồi").size(12.0).color(p.red));
+                                        ui.label(RichText::new(tr("Offline / Không phản hồi", "Offline / No response")).size(12.0).color(p.red));
                                     }
                                 }
                             }
@@ -210,13 +252,13 @@ impl crate::App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !is_pinned {
-                            if ui.add(btn_danger("Xoá")).clicked() {
+                            if ui.add(btn_danger(tr("Xoá", "Delete"))).clicked() {
                                 remove = Some(i);
                             }
                         } else {
-                            hint(ui, "Máy chủ mặc định");
+                            hint(ui, tr("Máy chủ mặc định", "Default server"));
                         }
-                        if ui.add_enabled(!running, btn_primary("Vào server")).clicked() {
+                        if ui.add_enabled(!running, btn_primary(tr("Vào server", "Join server"))).clicked() {
                             join = Some(s.address.clone());
                         }
                     });

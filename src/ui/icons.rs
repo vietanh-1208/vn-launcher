@@ -5,12 +5,12 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Rounding, Stroke, 
 pub enum QuickTileIcon {
     Downloads,
     Folder,
-    Gamepad,
-    Diamond,
-    ResourceCube,
-    Globe,
     Server,
     Info,
+    MultiTab,
+    AfkBolt,
+    ActiveTabs,
+    MinimizeTabs,
 }
 
 /// Draws a miniature isometric Minecraft grass-and-dirt block matching the brand icon.
@@ -250,58 +250,6 @@ pub fn draw_tile_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: Qu
             let tab = Rect::from_min_size(Pos2::new(body.left(), body.top() - r * 0.28), Vec2::new(r * 0.72, r * 0.30));
             painter.rect_stroke(tab, Rounding::same(1.5), st);
         }
-        QuickTileIcon::Gamepad => {
-            let c = Color32::from_rgb(74, 222, 128);
-            let st = Stroke::new(2.0_f32, c);
-            let body = Rect::from_center_size(center, Vec2::new(r * 1.85, r * 1.22));
-            painter.rect_stroke(body, Rounding::same(6.0), st);
-            painter.line_segment([Pos2::new(center.x - r * 0.45, center.y - r * 0.25), Pos2::new(center.x - r * 0.45, center.y + r * 0.25)], st);
-            painter.line_segment([Pos2::new(center.x - r * 0.70, center.y), Pos2::new(center.x - r * 0.20, center.y)], st);
-            painter.circle_filled(Pos2::new(center.x + r * 0.48, center.y - r * 0.16), 2.1, c);
-            painter.circle_filled(Pos2::new(center.x + r * 0.32, center.y + r * 0.16), 2.1, c);
-        }
-        QuickTileIcon::Diamond => {
-            let fill = Color32::from_rgb(56, 189, 248);
-            let light = Color32::from_rgb(186, 230, 253);
-            let pts = vec![
-                Pos2::new(center.x - r * 0.55, center.y - r * 0.68),
-                Pos2::new(center.x + r * 0.55, center.y - r * 0.68),
-                Pos2::new(center.x + r * 0.92, center.y - r * 0.15),
-                Pos2::new(center.x, center.y + r * 0.85),
-                Pos2::new(center.x - r * 0.92, center.y - r * 0.15),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.2_f32, light)));
-            painter.line_segment([Pos2::new(center.x - r * 0.90, center.y - r * 0.15), Pos2::new(center.x + r * 0.90, center.y - r * 0.15)], Stroke::new(1.2_f32, light));
-        }
-        QuickTileIcon::ResourceCube => {
-            let gold = Color32::from_rgb(250, 204, 21);
-            let st = Stroke::new(1.9_f32, gold);
-            let rx = r * 0.82;
-            let ry = r * 0.40;
-            let top = Pos2::new(center.x, center.y - r * 0.88);
-            let lt = Pos2::new(center.x - rx, center.y - r * 0.88 + ry);
-            let rt = Pos2::new(center.x + rx, center.y - r * 0.88 + ry);
-            let mid = Pos2::new(center.x, center.y - r * 0.88 + ry * 2.0);
-            let lb = Pos2::new(lt.x, center.y + r * 0.45);
-            let rb = Pos2::new(rt.x, center.y + r * 0.45);
-            let bot = Pos2::new(center.x, center.y + r * 0.88);
-            painter.line_segment([top, rt], st);
-            painter.line_segment([rt, mid], st);
-            painter.line_segment([mid, lt], st);
-            painter.line_segment([lt, top], st);
-            painter.line_segment([lt, lb], st);
-            painter.line_segment([lb, bot], st);
-            painter.line_segment([bot, rb], st);
-            painter.line_segment([rb, rt], st);
-            painter.line_segment([mid, bot], st);
-        }
-        QuickTileIcon::Globe => {
-            let cyan = Color32::from_rgb(34, 211, 238);
-            let st = Stroke::new(1.9_f32, cyan);
-            painter.circle_stroke(center, r * 0.88, st);
-            painter.line_segment([Pos2::new(center.x - r * 0.88, center.y), Pos2::new(center.x + r * 0.88, center.y)], st);
-            painter.line_segment([Pos2::new(center.x, center.y - r * 0.88), Pos2::new(center.x, center.y + r * 0.88)], st);
-        }
         QuickTileIcon::Server => {
             let emerald = Color32::from_rgb(52, 211, 153);
             let st = Stroke::new(1.9_f32, emerald);
@@ -315,6 +263,48 @@ pub fn draw_tile_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: Qu
             let green = Color32::from_rgb(74, 222, 128);
             painter.circle_stroke(center, r * 0.88, Stroke::new(2.0_f32, green));
             painter.text(center, Align2::CENTER_CENTER, "i", FontId::proportional(size * 0.50), green);
+        }
+        QuickTileIcon::MultiTab => {
+            let c = Color32::from_rgb(74, 222, 128);
+            let st = Stroke::new(1.8_f32, c);
+            let back = Rect::from_center_size(Pos2::new(center.x + r * 0.22, center.y - r * 0.22), Vec2::new(r * 1.15, r * 0.95));
+            let front = Rect::from_center_size(Pos2::new(center.x - r * 0.16, center.y + r * 0.16), Vec2::new(r * 1.15, r * 0.95));
+            painter.rect_stroke(back, Rounding::same(2.0), st);
+            painter.rect_filled(front, Rounding::same(2.0), Color32::from_rgb(20, 32, 26));
+            painter.rect_stroke(front, Rounding::same(2.0), st);
+            painter.line_segment([Pos2::new(front.center().x - r * 0.28, front.center().y), Pos2::new(front.center().x + r * 0.28, front.center().y)], st);
+            painter.line_segment([Pos2::new(front.center().x, front.center().y - r * 0.28), Pos2::new(front.center().x, front.center().y + r * 0.28)], st);
+        }
+        QuickTileIcon::AfkBolt => {
+            let amber = Color32::from_rgb(250, 204, 21);
+            let pts = vec![
+                Pos2::new(center.x + r * 0.12, center.y - r * 0.90),
+                Pos2::new(center.x - r * 0.55, center.y + r * 0.08),
+                Pos2::new(center.x + r * 0.04, center.y + r * 0.08),
+                Pos2::new(center.x - r * 0.18, center.y + r * 0.90),
+                Pos2::new(center.x + r * 0.55, center.y - r * 0.10),
+                Pos2::new(center.x - r * 0.04, center.y - r * 0.10),
+            ];
+            let st = Stroke::new(1.8_f32, amber);
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+            painter.line_segment([pts[pts.len() - 1], pts[0]], st);
+        }
+        QuickTileIcon::ActiveTabs => {
+            let cyan = Color32::from_rgb(56, 189, 248);
+            let st = Stroke::new(1.8_f32, cyan);
+            for dy in [-r * 0.48, 0.0, r * 0.48] {
+                painter.circle_filled(Pos2::new(center.x - r * 0.65, center.y + dy), 2.0, Color32::from_rgb(74, 222, 128));
+                painter.line_segment([Pos2::new(center.x - r * 0.28, center.y + dy), Pos2::new(center.x + r * 0.72, center.y + dy)], st);
+            }
+        }
+        QuickTileIcon::MinimizeTabs => {
+            let sky = Color32::from_rgb(148, 163, 184);
+            let st = Stroke::new(2.0_f32, sky);
+            let box_r = Rect::from_center_size(center, Vec2::new(r * 1.60, r * 1.30));
+            painter.rect_stroke(box_r, Rounding::same(2.5), st);
+            painter.line_segment([Pos2::new(center.x - r * 0.42, center.y + r * 0.22), Pos2::new(center.x + r * 0.42, center.y + r * 0.22)], Stroke::new(2.2_f32, Color32::from_rgb(74, 222, 128)));
         }
     }
 }

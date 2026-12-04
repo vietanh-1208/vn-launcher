@@ -35,6 +35,22 @@ struct JavaDownloadCandidate {
     sha256: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AzulPackageSummary {
+    package_uuid: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AzulPackageDetail {
+    name: String,
+    download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    sha256_hash: Option<String>,
+}
+
 const MS_OPENJDK_25_WIN64_ZIP_URL: &str = "https://aka.ms/download-jdk/microsoft-jdk-25-windows-x64.zip";
 const MS_OPENJDK_25_WIN64_SHA256_URL: &str = "https://aka.ms/download-jdk/microsoft-jdk-25-windows-x64.zip.sha256sum.txt";
 
@@ -108,6 +124,78 @@ fn windows_x64_java25_primary_candidate(fetched_sha256: Option<String>) -> JavaD
     }
 }
 
+fn pick_azul_win_x64_summary(items: &[AzulPackageSummary]) -> Option<&AzulPackageSummary> {
+    items.iter().find(|p| {
+        let lower = p.name.to_ascii_lowercase();
+        lower.contains("win_x64") && lower.ends_with(".zip")
+    })
+}
+
+fn resolve_azul_zulu_win64_jre_candidate(
+    client: &Client,
+    major: u32,
+) -> Result<Option<JavaDownloadCandidate>, String> {
+    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        return Ok(None);
+    }
+    let list_url = format!(
+        "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os=windows&archive_type=zip&java_package_type=jre&javafx_bundled=false&latest=true&release_status=ga&page_size=20",
+        major
+    );
+    let list_resp = client
+        .get(&list_url)
+        .header("User-Agent", crate::updater::app_user_agent())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .map_err(|e| format!("Lỗi kết nối API Azul Zulu Java: {}", e))?;
+    if !list_resp.status().is_success() {
+        return Err(format!(
+            "Azul Zulu trả về mã lỗi HTTP {} khi tìm Java {}",
+            list_resp.status(),
+            major
+        ));
+    }
+    let items: Vec<AzulPackageSummary> = list_resp
+        .json()
+        .map_err(|e| format!("Lỗi đọc danh sách gói Java từ Azul Zulu: {}", e))?;
+    let Some(chosen) = pick_azul_win_x64_summary(&items) else {
+        return Ok(None);
+    };
+
+    let detail_url = format!(
+        "https://api.azul.com/metadata/v1/zulu/packages/{}",
+        chosen.package_uuid
+    );
+    let detail_resp = client
+        .get(&detail_url)
+        .header("User-Agent", crate::updater::app_user_agent())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .map_err(|e| format!("Lỗi lấy chi tiết gói Azul Zulu Java {}: {}", major, e))?;
+    if !detail_resp.status().is_success() {
+        return Err(format!(
+            "Azul Zulu chi tiết trả về HTTP {} cho Java {}",
+            detail_resp.status(),
+            major
+        ));
+    }
+    let detail: AzulPackageDetail = detail_resp
+        .json()
+        .map_err(|e| format!("Lỗi đọc metadata chi tiết Azul Zulu Java {}: {}", major, e))?;
+    let sha256 = detail
+        .sha256_hash
+        .as_deref()
+        .and_then(parse_sha256_sum_text);
+
+    Ok(Some(JavaDownloadCandidate {
+        vendor_label: "Azul Zulu JRE (CDN tốc độ cao)".into(),
+        download_url: detail.download_url,
+        pkg_name: detail.name,
+        total_size: detail.size.unwrap_or(42_000_000),
+        sha256,
+    }))
+}
+
 fn resolve_java_download_candidates(client: &Client, major: u32) -> Result<Vec<JavaDownloadCandidate>, String> {
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
@@ -123,6 +211,14 @@ fn resolve_java_download_candidates(client: &Client, major: u32) -> Result<Vec<J
             .and_then(|r| r.text().ok())
             .and_then(|txt| parse_sha256_sum_text(&txt));
         candidates.push(windows_x64_java25_primary_candidate(fetched_sha));
+    }
+
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        match resolve_azul_zulu_win64_jre_candidate(client, major) {
+            Ok(Some(cand)) => candidates.push(cand),
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
     }
 
     let adoptium_os = if cfg!(target_os = "windows") {
@@ -144,6 +240,7 @@ fn resolve_java_download_candidates(client: &Client, major: u32) -> Result<Vec<J
     match client
         .get(&api_url)
         .header("User-Agent", crate::updater::app_user_agent())
+        .timeout(Duration::from_secs(15))
         .send()
     {
         Ok(resp) if resp.status().is_success() => {
@@ -642,8 +739,39 @@ fn java_runtime_mutex(runtimes_dir: &Path, major: u32) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// Removes abandoned Java download/extraction temp artifacts whose owning PID has already exited.
+fn cleanup_stale_java_temp_files(runtimes_dir: &Path, major: u32) {
+    let dir_prefix = format!("java-{}.tmp.", major);
+    let Ok(entries) = fs::read_dir(runtimes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let p = entry.path();
+        if p.is_dir() && name.starts_with(&dir_prefix) {
+            if let Some(pid) = name
+                .strip_prefix(&dir_prefix)
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                if !is_pid_alive(pid) {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        } else if p.is_file() && name.ends_with(".tmp") {
+            let trimmed = name.trim_end_matches(".tmp");
+            if let Some(pid) = trimmed.rsplit('.').next().and_then(|s| s.parse::<u32>().ok()) {
+                if !is_pid_alive(pid) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
 /// Ensures the requested Java major version (e.g. 25, 21, 17, 8) is available locally and passes `-version`.
-/// Downloads Eclipse Adoptium Temurin JRE automatically if missing or unreadable, serializing both threads and OS processes.
+/// Prefers high-speed official CDN runtimes (Microsoft OpenJDK for Java 25, Azul Zulu JRE for Windows x64,
+/// with Eclipse Adoptium Temurin fallback), serializing both threads and OS processes.
 pub fn ensure_java_runtime(
     client: &Client,
     runtimes_dir: &Path,
@@ -673,6 +801,7 @@ pub fn ensure_java_runtime(
         .lock()
         .map_err(|_| format!("Không khóa được tiến trình kiểm tra Java {}", major))?;
     let _proc_lock = acquire_cross_process_lock_with_timeout(runtimes_dir, major, Duration::from_secs(180))?;
+    cleanup_stale_java_temp_files(runtimes_dir, major);
 
     let mut fallback_existing: Option<PathBuf> = None;
     if let Some(existing) = find_installed_java_verified(runtimes_dir, major) {
@@ -713,9 +842,10 @@ pub fn ensure_java_runtime(
     } else {
         resolve_java_download_candidates(client, major)?
     };
+    let total_candidates = candidates.len();
     let mut attempt_errors = Vec::new();
 
-    for candidate in candidates {
+    for (cand_idx, candidate) in candidates.into_iter().enumerate() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -743,6 +873,7 @@ pub fn ensure_java_runtime(
             ),
         );
 
+        let has_fallback = cand_idx + 1 < total_candidates;
         if let Err(e) = download_file_with_progress(
             client,
             &candidate.download_url,
@@ -750,6 +881,7 @@ pub fn ensure_java_runtime(
             candidate.total_size,
             status_log,
             &format!("Java {}", major),
+            has_fallback,
         ) {
             let _ = fs::remove_file(&temp_archive);
             let _ = fs::remove_dir_all(&temp_dir);
@@ -827,11 +959,12 @@ fn download_file_with_progress(
     expected_size: u64,
     status_log: &Arc<Mutex<String>>,
     label: &str,
+    abort_if_too_slow: bool,
 ) -> Result<(), String> {
     let mut resp = client
         .get(url)
         .header("User-Agent", crate::updater::app_user_agent())
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(900))
         .send()
         .map_err(|e| format!("Lỗi tải {}: {}", label, e))?;
 
@@ -846,6 +979,8 @@ fn download_file_with_progress(
     let mut downloaded: u64 = 0;
     let mut buf = [0u8; 65536];
     let mut last_percent = 0;
+    let started = std::time::Instant::now();
+    let mut last_ui_tick = started;
 
     loop {
         let n = resp
@@ -857,17 +992,44 @@ fn download_file_with_progress(
         out.write_all(&buf[..n])
             .map_err(|e| format!("Lỗi ghi file {}: {}", dest.display(), e))?;
         downloaded += n as u64;
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        let bps = if elapsed_secs > 0.2 {
+            downloaded as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+        if abort_if_too_slow
+            && elapsed_secs >= 20.0
+            && downloaded < total / 2
+            && bps < 80.0 * 1024.0
+        {
+            return Err(format!(
+                "Nguồn tải {} quá chậm ({:.0} KB/s), chuyển sang nguồn dự phòng...",
+                label,
+                bps / 1024.0
+            ));
+        }
+
         let percent = ((downloaded * 100) / total).min(100);
-        if percent >= last_percent + 5 || percent == 100 {
+        if percent >= last_percent + 5 || percent == 100 || last_ui_tick.elapsed() >= Duration::from_millis(500) {
             last_percent = percent;
+            last_ui_tick = std::time::Instant::now();
+            let speed_text = if bps >= 1_048_576.0 {
+                format!("{:.1} MB/s", bps / 1_048_576.0)
+            } else if bps >= 1024.0 {
+                format!("{:.0} KB/s", bps / 1024.0)
+            } else {
+                "...".into()
+            };
             set_status(
                 status_log,
                 &format!(
-                    "☕ Đang tải {}: {}% ({:.1} / {:.1} MB)",
+                    "☕ Đang tải {}: {}% ({:.1} / {:.1} MB · {})",
                     label,
                     percent,
                     downloaded as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0
+                    total as f64 / 1_048_576.0,
+                    speed_text
                 ),
             );
         }
@@ -1187,6 +1349,75 @@ mod tests {
             assert!(resolved_sample.to_string_lossy().is_ascii());
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_azul_summary_selection_and_dead_pid_temp_cleanup() {
+        let items = vec![
+            AzulPackageSummary {
+                package_uuid: "u32".into(),
+                name: "zulu8.98.0.201-ca-jre8.0.514-win_i686.zip".into(),
+            },
+            AzulPackageSummary {
+                package_uuid: "u64".into(),
+                name: "zulu8.98.0.201-ca-jre8.0.514-win_x64.zip".into(),
+            },
+        ];
+        let picked = pick_azul_win_x64_summary(&items).expect("must pick win_x64 over win_i686");
+        assert_eq!(picked.package_uuid, "u64");
+
+        let base = std::env::temp_dir().join(format!("vn_java_tmp_cleanup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let live_pid = std::process::id();
+        let dead_pid = 99_999_999u32;
+        let dead_zip = base.join(format!("OpenJDK8U-jre.zip.{}.tmp", dead_pid));
+        let dead_dir = base.join(format!("java-8.tmp.{}.123", dead_pid));
+        let live_zip = base.join(format!("zulu8.zip.{}.tmp", live_pid));
+        let live_dir = base.join(format!("java-8.tmp.{}.456", live_pid));
+
+        fs::write(&dead_zip, b"stale").unwrap();
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::write(dead_dir.join("part.txt"), b"stale").unwrap();
+        fs::write(&live_zip, b"active").unwrap();
+        fs::create_dir_all(&live_dir).unwrap();
+
+        cleanup_stale_java_temp_files(&base, 8);
+
+        assert!(!dead_zip.exists(), "dead-PID archive temp must be removed");
+        assert!(!dead_dir.exists(), "dead-PID staging dir must be removed");
+        assert!(live_zip.exists(), "live-PID archive temp must be preserved");
+        assert!(live_dir.exists(), "live-PID staging dir must be preserved");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_azul_zulu_java8_download_and_verify() {
+        let base = std::env::temp_dir().join(format!("vn_java8_live_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let runtimes = base.join("runtimes");
+        fs::create_dir_all(&runtimes).unwrap();
+        let client = crate::mojang::build_http_client(300).unwrap();
+        let status = Arc::new(Mutex::new(String::new()));
+        let t0 = std::time::Instant::now();
+        let java_exe = ensure_java_runtime(&client, &runtimes, 8, "", &status)
+            .expect("Java 8 via Azul Zulu CDN must download, verify SHA-256, and extract cleanly");
+        let elapsed = t0.elapsed();
+        let (major, banner) = verify_java_executable(&java_exe).unwrap();
+        let last_status = status.lock().unwrap().clone();
+        println!(
+            "Downloaded & verified Java {} in {:.2}s | exe={} | banner={} | last_status={}",
+            major,
+            elapsed.as_secs_f64(),
+            java_exe.display(),
+            banner,
+            last_status
+        );
+        assert_eq!(major, 8);
         let _ = fs::remove_dir_all(&base);
     }
 }

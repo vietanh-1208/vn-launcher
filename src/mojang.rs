@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -55,6 +55,29 @@ pub fn mirror_mojang_url(url: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Ordered candidate URLs for resilient artifact download (primary Mojang/upstream, BMCLAPI mirror,
+/// and Maven Central / Forge Maven fallbacks for standard Minecraft libraries).
+pub fn download_candidate_urls(url: &str) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if let Some(m) = mirror_mojang_url(url) {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    if let Some(rest) = url.strip_prefix("https://libraries.minecraft.net/") {
+        for base in [
+            "https://repo1.maven.org/maven2/",
+            "https://maven.minecraftforge.net/",
+        ] {
+            let cand = format!("{}{}", base, rest);
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -265,6 +288,10 @@ mod scope_tests {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VersionInfo {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub version_type: Option<String>,
+    #[serde(default, rename = "minecraftArguments")]
+    pub minecraft_arguments: Option<String>,
     #[serde(rename = "mainClass")]
     pub main_class: String,
     #[serde(rename = "assetIndex")]
@@ -646,7 +673,12 @@ pub fn ensure_vanilla_version(
         }
     }
 
-    let pool_threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 2).clamp(4, 16);
+    // Deduplicate library download tasks by destination path (Mojang JSONs like 1.13.2/1.14.3 list LWJGL twice),
+    // keeping `is_native_zip = true` first so native extraction is never dropped.
+    tasks.sort_by(|a, b| a.dest.cmp(&b.dest).then_with(|| b.is_native_zip.cmp(&a.is_native_zip)));
+    tasks.dedup_by(|a, b| a.dest == b.dest);
+
+    let pool_threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 2).clamp(4, 8);
     let io_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(pool_threads)
         .build()
@@ -810,25 +842,46 @@ pub fn verify_file_sha1(path: &Path, expected_sha1: Option<&str>) -> bool {
     digest.eq_ignore_ascii_case(expected)
 }
 
+fn url_host_label(url: &str) -> &str {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|s| s.split('/').next())
+        .unwrap_or(url)
+}
+
+fn dest_download_lock(dest: &Path) -> Arc<Mutex<()>> {
+    static DEST_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let map_mutex = DEST_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 pub fn download_file_verified(
     client: &Client,
     url: &str,
     dest: &Path,
     expected_sha1: Option<&str>,
 ) -> Result<(), String> {
+    let dest_lock = dest_download_lock(dest);
+    let _dest_guard = dest_lock.lock().unwrap_or_else(|p| p.into_inner());
+    if expected_sha1.is_some() && verify_file_sha1(dest, expected_sha1) {
+        return Ok(());
+    }
     if let Some(parent) = dest.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
 
-    let mirror_url = mirror_mojang_url(url);
-    for attempt in 1..=4 {
-        let target_url = if attempt % 2 == 0 {
-            mirror_url.as_deref().unwrap_or(url)
-        } else {
-            url
-        };
+    static PART_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let candidates = download_candidate_urls(url);
+    let max_attempts = (candidates.len() * 2).clamp(4, 6);
+    let mut last_err = "không có phản hồi".to_string();
+
+    for attempt in 0..max_attempts {
+        let target_url = &candidates[attempt % candidates.len()];
+        let host = url_host_label(target_url);
         let resp_res = client
             .get(target_url)
             .header("User-Agent", crate::updater::app_user_agent())
@@ -838,19 +891,20 @@ pub fn download_file_verified(
         match resp_res {
             Ok(mut resp) if resp.status().is_success() => {
                 let expected_len = resp.content_length();
-                let tmp_path = dest.with_extension("part");
+                let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = dest.with_extension(format!("{}.{}.part", std::process::id(), seq));
                 let file = File::create(&tmp_path).map_err(|e| e.to_string())?;
                 let mut writer = std::io::BufWriter::with_capacity(65536, file);
                 let mut hasher = Sha1::new();
                 let mut buf = [0u8; 65536];
-                let mut copy_ok = true;
+                let mut copy_err: Option<String> = None;
                 let mut written: u64 = 0;
                 loop {
                     match resp.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if writer.write_all(&buf[..n]).is_err() {
-                                copy_ok = false;
+                            if let Err(e) = writer.write_all(&buf[..n]) {
+                                copy_err = Some(format!("lỗi ghi đĩa ({}): {}", host, e));
                                 break;
                             }
                             written += n as u64;
@@ -858,41 +912,296 @@ pub fn download_file_verified(
                                 hasher.update(&buf[..n]);
                             }
                         }
-                        Err(_) => {
-                            copy_ok = false;
+                        Err(e) => {
+                            copy_err = Some(format!("đứt luồng tải từ {}: {}", host, e));
                             break;
                         }
                     }
                 }
-                let flush_ok = writer.flush().is_ok();
+                let flush_res = writer.flush();
                 drop(writer);
-                let len_ok = expected_len.map(|e| e == 0 || written == e).unwrap_or(true) && written > 0;
-                let hash_ok = match expected_sha1 {
-                    Some(exp) => format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(exp),
-                    None => true,
-                };
-                if copy_ok && flush_ok && len_ok && hash_ok {
-                    if dest.exists() {
-                        let _ = fs::remove_file(dest);
-                    }
-                    if let Err(e) = fs::rename(&tmp_path, dest) {
+                if let Some(ce) = copy_err {
+                    let _ = fs::remove_file(&tmp_path);
+                    last_err = ce;
+                } else if let Err(fe) = flush_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    last_err = format!("lỗi ghi đệm đĩa: {}", fe);
+                } else if written == 0 || expected_len.is_some_and(|e| e > 0 && written != e) {
+                    let _ = fs::remove_file(&tmp_path);
+                    last_err = format!(
+                        "tải thiếu dữ liệu ({}/{} bytes) từ {}",
+                        written,
+                        expected_len.unwrap_or(0),
+                        host
+                    );
+                } else {
+                    let hash_ok = match expected_sha1 {
+                        Some(exp) => format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(exp),
+                        None => true,
+                    };
+                    if !hash_ok {
                         let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("Không ghi được file '{}' (có thể đang được tiến trình khác mở): {}", dest.display(), e));
+                        last_err = format!("sai mã SHA-1 từ {}", host);
+                    } else {
+                        if dest.exists() {
+                            let _ = fs::remove_file(dest);
+                        }
+                        if let Err(e) = fs::rename(&tmp_path, dest) {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(format!(
+                                "Không ghi được file '{}' (có thể đang được tiến trình khác mở): {}",
+                                dest.display(),
+                                e
+                            ));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-                let _ = fs::remove_file(&tmp_path);
             }
-            _ => {}
+            Ok(resp) => {
+                last_err = format!("HTTP {} từ {}", resp.status(), host);
+            }
+            Err(e) => {
+                last_err = format!("lỗi kết nối ({}): {}", host, e);
+            }
         }
 
-        if attempt == 4 {
-            return Err(format!("Không thể tải file từ URL: {}", url));
+        if attempt + 1 < max_attempts {
+            let backoff_ms = 250u64 << attempt.min(3);
+            thread::sleep(Duration::from_millis(backoff_ms));
         }
-        let backoff_ms = 250u64 << (attempt - 1);
-        thread::sleep(Duration::from_millis(backoff_ms));
+    }
+
+    Err(format!(
+        "Không thể tải file từ URL: {} (Chi tiết: {})",
+        url, last_err
+    ))
+}
+
+/// Verifies that `dir` is writable and has at least `required_bytes` free disk space.
+pub fn ensure_writable_and_space(dir: &Path, required_bytes: u64) -> Result<(), String> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Không thể tạo thư mục '{}': {} (kiểm tra quyền ghi).",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    let probe = dir.join(format!(".vn_write_probe_{}.tmp", std::process::id()));
+    File::create(&probe)
+        .and_then(|mut f| f.write_all(b"ok"))
+        .map_err(|e| {
+            format!(
+                "Thư mục '{}' không có quyền ghi: {}",
+                dir.display(),
+                e
+            )
+        })?;
+    let _ = fs::remove_file(&probe);
+
+    #[cfg(windows)]
+    if required_bytes > 0 {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail as *mut u64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && free_avail < required_bytes {
+            let need_mb = required_bytes / (1024 * 1024);
+            let avail_mb = free_avail / (1024 * 1024);
+            return Err(format!(
+                "Không đủ dung lượng ổ đĩa tại '{}': còn {} MB, cần tối thiểu {} MB.",
+                dir.display(),
+                avail_mb,
+                need_mb
+            ));
+        }
     }
     Ok(())
+}
+
+/// Downloads a file with verified HTTP `Range` resume:
+/// - Resumes ONLY when `.resume.part` + `.resume.meta` exist, server replies `206 Partial Content`,
+///   `Content-Range` starts at the exact local offset, and `ETag`/`Last-Modified` matches.
+/// - Otherwise discards partial data and downloads cleanly from byte 0.
+/// - Never treats `.part`/`.tmp` as complete; atomic-renames only after full size + SHA-1 check.
+pub fn download_with_verified_range(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    expected_sha1: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    if let Some(parent) = dest.parent() {
+        ensure_writable_and_space(parent, 0)?;
+    }
+
+    let part_path = dest.with_extension("resume.part");
+    let meta_path = dest.with_extension("resume.meta");
+    let mut last_err = "không có phản hồi".to_string();
+
+    for attempt in 0..4 {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err("Đã huỷ tải xuống theo yêu cầu người dùng.".into());
+        }
+
+        let mut resume_offset: u64 = 0;
+        let mut saved_validator = String::new();
+        if let (Ok(pmeta), Ok(mraw)) = (fs::metadata(&part_path), fs::read_to_string(&meta_path)) {
+            let lines: Vec<&str> = mraw.lines().collect();
+            if pmeta.len() > 0
+                && lines.len() >= 2
+                && lines[0] == url
+                && !lines[1].trim().is_empty()
+            {
+                resume_offset = pmeta.len();
+                saved_validator = lines[1].trim().to_string();
+            }
+        }
+
+        let mut req = client
+            .get(url)
+            .header("User-Agent", crate::updater::app_user_agent())
+            .timeout(Duration::from_secs(90));
+        if resume_offset > 0 {
+            req = req.header("Range", format!("bytes={}-", resume_offset));
+        }
+
+        match req.send() {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                let resp_validator = resp
+                    .headers()
+                    .get("etag")
+                    .or_else(|| resp.headers().get("last-modified"))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                let content_range_ok = status == 206
+                    && resume_offset > 0
+                    && !saved_validator.is_empty()
+                    && resp_validator == saved_validator
+                    && resp
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|cr| cr.starts_with(&format!("bytes {}-", resume_offset)));
+
+                let append_mode = content_range_ok;
+                if !append_mode {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&meta_path);
+                    if status != 200 {
+                        last_err = format!("HTTP {}", status);
+                        if attempt + 1 < 4 {
+                            thread::sleep(Duration::from_millis(200u64 << attempt));
+                        }
+                        continue;
+                    }
+                }
+
+                if !resp_validator.is_empty() {
+                    let _ = fs::write(&meta_path, format!("{}\n{}\n", url, resp_validator));
+                }
+                let expected_chunk_len = resp.content_length();
+                let file = if append_mode {
+                    OpenOptions::new().create(true).append(true).open(&part_path)
+                } else {
+                    File::create(&part_path)
+                }
+                .map_err(|e| e.to_string())?;
+
+                let mut writer = std::io::BufWriter::with_capacity(65536, file);
+                let mut buf = [0u8; 65536];
+                let mut written_this_attempt: u64 = 0;
+                let mut stream_err: Option<String> = None;
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        stream_err = Some("Đã huỷ tải xuống.".into());
+                        break;
+                    }
+                    match resp.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(e) = writer.write_all(&buf[..n]) {
+                                stream_err = Some(format!("lỗi ghi đĩa: {}", e));
+                                break;
+                            }
+                            written_this_attempt += n as u64;
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("đứt luồng tải: {}", e));
+                            break;
+                        }
+                    }
+                }
+                let _ = writer.flush();
+                drop(writer);
+
+                if let Some(se) = stream_err {
+                    last_err = se;
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        return Err("Đã huỷ tải xuống theo yêu cầu người dùng.".into());
+                    }
+                } else if expected_chunk_len.is_some_and(|e| e > 0 && written_this_attempt != e) {
+                    last_err = format!(
+                        "tải thiếu dữ liệu ({}/{} bytes)",
+                        written_this_attempt,
+                        expected_chunk_len.unwrap_or(0)
+                    );
+                } else {
+                    let hash_ok = match expected_sha1 {
+                        Some(exp) => verify_file_sha1(&part_path, Some(exp)),
+                        None => fs::metadata(&part_path).map(|m| m.len() > 0).unwrap_or(false),
+                    };
+                    if !hash_ok {
+                        let _ = fs::remove_file(&part_path);
+                        let _ = fs::remove_file(&meta_path);
+                        last_err = "sai mã kiểm tra SHA-1 hoặc file trống".into();
+                    } else {
+                        if dest.exists() {
+                            let _ = fs::remove_file(dest);
+                        }
+                        fs::rename(&part_path, dest).map_err(|e| {
+                            format!("Không ghi được file '{}': {}", dest.display(), e)
+                        })?;
+                        let _ = fs::remove_file(&meta_path);
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("lỗi kết nối: {}", e);
+            }
+        }
+
+        if attempt + 1 < 4 {
+            thread::sleep(Duration::from_millis(200u64 << attempt));
+        }
+    }
+
+    Err(format!("Không thể tải '{}': {}", url, last_err))
 }
 
 fn extract_native_jar(jar_path: &Path, natives_dir: &Path) -> Result<(), String> {
@@ -1094,5 +1403,125 @@ mod hash_tests {
             sha512_bytes_hex(b"abc"),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
+    }
+
+    #[test]
+    fn test_library_download_candidate_urls_include_bmclapi_maven_central_and_forge() {
+        let cands = download_candidate_urls(
+            "https://libraries.minecraft.net/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar",
+        );
+        assert_eq!(
+            cands,
+            vec![
+                "https://libraries.minecraft.net/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar".to_string(),
+                "https://bmclapi2.bangbang93.com/maven/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar".to_string(),
+                "https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar".to_string(),
+                "https://maven.minecraftforge.net/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_authlib_injector_and_lz4_java_mirrors() {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("client");
+        let base = std::env::temp_dir().join(format!("vn_launcher_dl_check_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp dir");
+
+        let authlib_res = crate::auth::ensure_authlib_injector(&client, &base);
+        match &authlib_res {
+            Ok(p) => {
+                let bytes = fs::read(p).expect("read authlib-injector.jar");
+                assert!(bytes.len() > 100_000 && bytes.starts_with(b"PK\x03\x04"));
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&base);
+                panic!("ensure_authlib_injector failed: {}", e);
+            }
+        }
+
+        let expected_sha1 = Some("f541d7f910fe3d76f38f799c507c48cc81b12ecb");
+        for (idx, url) in [
+            "https://libraries.minecraft.net/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar",
+            "https://bmclapi2.bangbang93.com/maven/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar",
+            "https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dest = base.join(format!("lz4-java-{}.jar", idx));
+            if let Err(e) = download_file_verified(&client, url, &dest, expected_sha1) {
+                let _ = fs::remove_dir_all(&base);
+                panic!("download_file_verified failed for {}: {}", url, e);
+            }
+            let meta = fs::metadata(&dest).expect("lz4 stat");
+            assert!(meta.len() > 500_000, "unexpected size for {}", url);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ensure_writable_and_space_and_verified_range_resume() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("vn_mojang_range_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_writable_and_space(&dir, 1024).expect("temp dir should be writable and have >1KB free");
+
+        let full_payload = b"VN_LAUNCHER_RANGE_PAYLOAD_0123456789ABCDEF";
+        let mut hasher = Sha1::new();
+        hasher.update(full_payload);
+        let expected_sha1 = format!("{:x}", hasher.finalize());
+
+        // Pre-seed 10 bytes as .resume.part with matching ETag
+        let dest = dir.join("artifact.bin");
+        let part = dest.with_extension("resume.part");
+        let meta = dest.with_extension("resume.meta");
+        fs::write(&part, &full_payload[..10]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{}/artifact.bin", port);
+        fs::write(&meta, format!("{}\n\"etag-v1\"\n", url)).unwrap();
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                assert!(
+                    req_str.to_ascii_lowercase().contains("range: bytes=10-"),
+                    "Expected Range header, got: {}",
+                    req_str
+                );
+                let rest = &full_payload[10..];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 10-{}/{}\r\nETag: \"etag-v1\"\r\nConnection: close\r\n\r\n",
+                    rest.len(),
+                    full_payload.len() - 1,
+                    full_payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(rest);
+            }
+        });
+
+        let client = build_http_client(5).unwrap();
+        download_with_verified_range(&client, &url, &dest, Some(&expected_sha1), None)
+            .expect("verified 206 resume should succeed");
+        let _ = srv.join();
+
+        assert_eq!(fs::read(&dest).unwrap(), full_payload);
+        assert!(!part.exists());
+        assert!(!meta.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

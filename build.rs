@@ -352,10 +352,56 @@ fn build_version_info_blob(ver: &str) -> Vec<u8> {
     root
 }
 
-/// Builds a minimal x86_64 COFF object file containing a `.rsrc` section with RT_ICON (3), RT_GROUP_ICON (14), and RT_VERSION (16).
-fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8], ver_blob: &[u8]) -> Vec<u8> {
+/// Builds the Windows application manifest (`RT_MANIFEST` ID 1) declaring `asInvoker`,
+/// Windows 10/11 compatibility, Common Controls v6, long paths, and PerMonitorV2 DPI awareness.
+fn build_manifest_blob() -> Vec<u8> {
+    let xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n",
+        "  <assemblyIdentity version=\"1.0.0.0\" processorArchitecture=\"*\" name=\"VNLauncher.App\" type=\"win32\"/>\r\n",
+        "  <description>VN Launcher - Minecraft: Java Edition Launcher</description>\r\n",
+        "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n",
+        "    <security>\r\n",
+        "      <requestedPrivileges>\r\n",
+        "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\r\n",
+        "      </requestedPrivileges>\r\n",
+        "    </security>\r\n",
+        "  </trustInfo>\r\n",
+        "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\r\n",
+        "    <application>\r\n",
+        "      <!-- Windows 10 and Windows 11 -->\r\n",
+        "      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\r\n",
+        "      <!-- Windows 8.1 -->\r\n",
+        "      <supportedOS Id=\"{1f676c76-80e1-4239-95bb-83d0f6d0da78}\"/>\r\n",
+        "    </application>\r\n",
+        "  </compatibility>\r\n",
+        "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n",
+        "    <windowsSettings>\r\n",
+        "      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\r\n",
+        "      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>\r\n",
+        "      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\r\n",
+        "    </windowsSettings>\r\n",
+        "  </application>\r\n",
+        "  <dependency>\r\n",
+        "    <dependentAssembly>\r\n",
+        "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>\r\n",
+        "    </dependentAssembly>\r\n",
+        "  </dependency>\r\n",
+        "</assembly>\r\n",
+    );
+    xml.as_bytes().to_vec()
+}
+
+/// Builds a minimal x86_64 COFF object file containing a `.rsrc` section with
+/// RT_ICON (3), RT_GROUP_ICON (14), RT_VERSION (16), and RT_MANIFEST (24).
+fn build_coff_rsrc_object(
+    dibs: &[Vec<u8>],
+    grp: &[u8],
+    ver_blob: &[u8],
+    manifest_blob: &[u8],
+) -> Vec<u8> {
     let n_icons = dibs.len();
-    let total_items = n_icons + 2; // n_icons under RT_ICON (3) + 1 under RT_GROUP_ICON (14) + 1 under RT_VERSION (16)
+    let total_items = n_icons + 3; // n_icons under RT_ICON (3) + RT_GROUP_ICON (14) + RT_VERSION (16) + RT_MANIFEST (24)
 
     let mut rsrc = Vec::new();
     let push_dir = |buf: &mut Vec<u8>, id_count: u16| {
@@ -373,24 +419,27 @@ fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8], ver_blob: &[u8]) -> Vec<
     };
 
     // Layout offsets inside `.rsrc`:
-    // 0x00: Root Dir (16) + 3 entries (24) = 40 bytes (0..40)
-    // 40: Type 3 (RT_ICON) Dir (16) + n_icons * 8 bytes
-    let off_type3_dir = 40u32;
+    // 0x00: Root Dir (16) + 4 entries (32) = 48 bytes (0..48)
+    // 48: Type 3 (RT_ICON) Dir (16) + n_icons * 8 bytes
+    let off_type3_dir = 48u32;
     let off_type14_dir = off_type3_dir + 16 + (n_icons as u32) * 8;
     // Type 14 (RT_GROUP_ICON) Dir (16) + 1 * 8 = 24 bytes
     let off_type16_dir = off_type14_dir + 24;
     // Type 16 (RT_VERSION) Dir (16) + 1 * 8 = 24 bytes
-    let off_lang_dirs = off_type16_dir + 24;
+    let off_type24_dir = off_type16_dir + 24;
+    // Type 24 (RT_MANIFEST) Dir (16) + 1 * 8 = 24 bytes
+    let off_lang_dirs = off_type24_dir + 24;
     // Each item has a Lang Dir (16 + 8 = 24 bytes)
     let off_data_entries = off_lang_dirs + (total_items as u32) * 24;
     // Each item has an IMAGE_RESOURCE_DATA_ENTRY (16 bytes)
     let off_payloads = off_data_entries + (total_items as u32) * 16;
 
-    // 1. Root directory (Types sorted ascending: 3 = RT_ICON, 14 = RT_GROUP_ICON, 16 = RT_VERSION)
-    push_dir(&mut rsrc, 3);
+    // 1. Root directory (Types sorted ascending: 3 = RT_ICON, 14 = RT_GROUP_ICON, 16 = RT_VERSION, 24 = RT_MANIFEST)
+    push_dir(&mut rsrc, 4);
     push_entry(&mut rsrc, 3, off_type3_dir, true);
     push_entry(&mut rsrc, 14, off_type14_dir, true);
     push_entry(&mut rsrc, 16, off_type16_dir, true);
+    push_entry(&mut rsrc, 24, off_type24_dir, true);
 
     // 2. Type 3 (RT_ICON) directory: IDs 1..=n_icons
     push_dir(&mut rsrc, n_icons as u16);
@@ -409,14 +458,20 @@ fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8], ver_blob: &[u8]) -> Vec<
     let ver_lang_dir_off = off_lang_dirs + ((n_icons + 1) as u32) * 24;
     push_entry(&mut rsrc, 1, ver_lang_dir_off, true);
 
-    // 5. Language directories (Language 0x0409 = en-US)
+    // 5. Type 24 (RT_MANIFEST) directory: ID 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID)
+    push_dir(&mut rsrc, 1);
+    let man_lang_dir_off = off_lang_dirs + ((n_icons + 2) as u32) * 24;
+    push_entry(&mut rsrc, 1, man_lang_dir_off, true);
+
+    // 6. Language directories (`0x0000` neutral for RT_MANIFEST, `0x0409` en-US for icon/version)
     for i in 0..total_items {
         push_dir(&mut rsrc, 1);
         let data_entry_off = off_data_entries + (i as u32) * 16;
-        push_entry(&mut rsrc, 0x0409, data_entry_off, false);
+        let lang_id = if i == n_icons + 2 { 0x0000 } else { 0x0409 };
+        push_entry(&mut rsrc, lang_id, data_entry_off, false);
     }
 
-    // 6. Compute payload offsets (8-byte aligned) and write IMAGE_RESOURCE_DATA_ENTRY structs
+    // 7. Compute payload offsets (8-byte aligned) and write IMAGE_RESOURCE_DATA_ENTRY structs
     let mut payload_blob = Vec::new();
     let mut reloc_offsets = Vec::with_capacity(total_items);
     for i in 0..total_items {
@@ -427,8 +482,10 @@ fn build_coff_rsrc_object(dibs: &[Vec<u8>], grp: &[u8], ver_blob: &[u8]) -> Vec<
             &dibs[i]
         } else if i == n_icons {
             grp
-        } else {
+        } else if i == n_icons + 1 {
             ver_blob
+        } else {
+            manifest_blob
         };
         let data_rva_in_rsrc = off_payloads + (payload_blob.len() as u32);
         let reloc_pos_in_rsrc = rsrc.len() as u32; // OffsetToData is the first field of IMAGE_RESOURCE_DATA_ENTRY
@@ -513,9 +570,14 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let _ = fs::write("vn-launcher.ico", &ico);
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.6.0".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.6.1".to_string());
     let ver_blob = build_version_info_blob(&pkg_ver);
+    let manifest_blob = build_manifest_blob();
     let coff_path = out_dir.join("vn_icon_rsrc.o");
-    fs::write(&coff_path, build_coff_rsrc_object(&dibs, &grp, &ver_blob)).expect("write vn_icon_rsrc.o");
+    fs::write(
+        &coff_path,
+        build_coff_rsrc_object(&dibs, &grp, &ver_blob, &manifest_blob),
+    )
+    .expect("write vn_icon_rsrc.o");
     println!("cargo:rustc-link-arg-bins={}", coff_path.display());
 }

@@ -14,14 +14,14 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Nguyễn Trọng Việt Anh (Vanh)")]
 [assembly: AssemblyProduct("VN Launcher")]
 [assembly: AssemblyCopyright("Copyright © 2026 Nguyễn Trọng Việt Anh (Vanh)")]
-[assembly: AssemblyVersion("2.6.0.0")]
-[assembly: AssemblyFileVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.6.1.0")]
+[assembly: AssemblyFileVersion("2.6.1.0")]
 
 namespace VNLauncherSetup
 {
     public class SetupWizard : Form
     {
-        public const string AppVersion = "2.6.0";
+        public const string AppVersion = "2.6.1";
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
@@ -420,15 +420,41 @@ namespace VNLauncherSetup
             }
             else if (pageIndex == 3)
             {
-                if (chkLaunchNow != null && chkLaunchNow.Checked && File.Exists(installedExePath))
+                if (chkLaunchNow != null && chkLaunchNow.Checked)
                 {
                     try
                     {
-                        ProcessStartInfo psi = new ProcessStartInfo(installedExePath);
-                        psi.WorkingDirectory = Path.GetDirectoryName(installedExePath);
-                        Process.Start(psi);
+                        if (!File.Exists(installedExePath))
+                        {
+                            MessageBox.Show(this, "Không tìm thấy tệp khởi chạy: " + installedExePath, "VN Launcher Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        else
+                        {
+                            string installDir = Path.GetDirectoryName(installedExePath) ?? "";
+                            string wv2Dll = Path.Combine(installDir, "WebView2Loader.dll");
+                            if (!File.Exists(wv2Dll))
+                            {
+                                MessageBox.Show(
+                                    this,
+                                    "Thiếu thư viện WebView2Loader.dll cạnh VN Launcher.exe tại:\r\n" + wv2Dll +
+                                    "\r\n\r\nCó thể phần mềm diệt virus / Windows Security đã chặn hoặc cách ly tệp này.",
+                                    "VN Launcher Setup",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Error
+                                );
+                            }
+                            else
+                            {
+                                ProcessStartInfo psi = new ProcessStartInfo(installedExePath);
+                                psi.WorkingDirectory = installDir;
+                                Process.Start(psi);
+                            }
+                        }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, "Không thể mở VN Launcher: " + ex.Message, "VN Launcher Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
                 }
                 this.Close();
             }
@@ -467,13 +493,15 @@ namespace VNLauncherSetup
                 Thread.Sleep(250);
 
                 string targetExe = Path.Combine(targetDir, "VN Launcher.exe");
-                StopTargetProcesses(targetExe, targetDir, 0);
+                bool sawProtectedProc = StopTargetProcesses(targetExe, targetDir, 0);
 
                 LogStep(35, "Đang trích xuất ứng dụng VN Launcher.exe...", "Giải nén: VN Launcher.exe -> " + targetExe);
-                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói tài nguyên VNLauncher.exe bên trong bộ cài.");
+                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói tài nguyên VNLauncher.exe bên trong bộ cài.", sawProtectedProc);
 
                 string targetDll = Path.Combine(targetDir, "WebView2Loader.dll");
-                WriteEmbeddedResourceSafely("WebView2Loader.dll", targetDll, "Thiếu tệp WebView2Loader.dll đi kèm trong bộ cài đặt VN Launcher.");
+                LogStep(48, "Đang trích xuất thư viện WebView2Loader.dll...", "Giải nén: WebView2Loader.dll -> " + targetDll);
+                WriteEmbeddedResourceSafely("WebView2Loader.dll", targetDll, "Thiếu tệp WebView2Loader.dll đi kèm trong bộ cài đặt VN Launcher.", sawProtectedProc);
+                VerifyInstalledPair(targetExe, targetDll);
                 Thread.Sleep(300);
 
                 LogStep(60, "Đang cấu hình thư mục dữ liệu trong AppData...", "Lưu cấu hình: %APPDATA%\\VNLauncher\\vn_launcher_config.json");
@@ -618,10 +646,11 @@ namespace VNLauncherSetup
             return "";
         }
 
-        private static void StopTargetProcesses(string targetExe, string targetDir, int graceChecksBeforeKill)
+        private static bool StopTargetProcesses(string targetExe, string targetDir, int graceChecksBeforeKill)
         {
             string[] candidateNames = new[] { "VN Launcher", "vn-launcher" };
             int maxIterations = graceChecksBeforeKill > 0 ? graceChecksBeforeKill + 10 : 1;
+            bool sawProtectedProcess = false;
             for (int i = 0; i < maxIterations; i++)
             {
                 bool anyRunning = false;
@@ -636,6 +665,11 @@ namespace VNLauncherSetup
                         try
                         {
                             string exePath = TryGetProcessPath(p);
+                            if (string.IsNullOrEmpty(exePath))
+                            {
+                                sawProtectedProcess = true;
+                                continue;
+                            }
                             if (!ShouldStopProcessForTarget(exePath, targetExe, targetDir))
                                 continue;
 
@@ -647,7 +681,10 @@ namespace VNLauncherSetup
                                     p.Kill();
                                     p.WaitForExit(1500);
                                 }
-                                catch { }
+                                catch (Exception)
+                                {
+                                    sawProtectedProcess = true;
+                                }
                             }
                         }
                         finally
@@ -659,9 +696,22 @@ namespace VNLauncherSetup
                 if (!anyRunning) break;
                 Thread.Sleep(250);
             }
+            return sawProtectedProcess;
         }
 
-        private static void WriteEmbeddedResourceSafely(string resourceName, string destinationPath, string missingMessage)
+        private static void VerifyInstalledPair(string targetExe, string targetDll)
+        {
+            if (!File.Exists(targetExe) || new FileInfo(targetExe).Length == 0)
+            {
+                throw new Exception("Tệp VN Launcher.exe bị thiếu hoặc rỗng sau khi giải nén tại \"" + targetExe + "\". Có thể phần mềm diệt virus / Windows Security đã chặn tệp này.");
+            }
+            if (!File.Exists(targetDll) || new FileInfo(targetDll).Length == 0)
+            {
+                throw new Exception("Thiếu tệp bắt buộc WebView2Loader.dll bên cạnh VN Launcher.exe tại \"" + targetDll + "\". Có thể phần mềm diệt virus / Windows Security đã cách ly tệp này.");
+            }
+        }
+
+        private static void WriteEmbeddedResourceSafely(string resourceName, string destinationPath, string missingMessage, bool sawProtectedProcess)
         {
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
             {
@@ -679,6 +729,26 @@ namespace VNLauncherSetup
                     if (File.Exists(destinationPath))
                         File.Delete(destinationPath);
                     File.Move(tmpPath, destinationPath);
+                    if (!File.Exists(destinationPath) || new FileInfo(destinationPath).Length == 0)
+                    {
+                        throw new Exception("Tệp \"" + destinationPath + "\" không tồn tại sau khi ghi. Có thể đã bị phần mềm bảo mật chặn.");
+                    }
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    string hint = sawProtectedProcess
+                        ? "Phát hiện tiến trình VN Launcher cũ đang chạy với quyền Quản trị viên (Administrator) hoặc khác quyền truy cập. "
+                        : "";
+                    throw new Exception("Không có quyền ghi đè \"" + destinationPath + "\". " + hint + "Hãy đóng hoàn toàn VN Launcher hoặc chạy bộ cài bằng quyền Administrator. (" + ex.Message + ")", ex);
+                }
+                catch (IOException ex)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    string hint = sawProtectedProcess
+                        ? "Tệp đang bị khóa (có thể VN Launcher cũ đang chạy với quyền Administrator). "
+                        : "Tệp đang bị một tiến trình khác khóa. ";
+                    throw new Exception("Không thể cập nhật \"" + destinationPath + "\": " + hint + "Vui lòng đóng hoàn toàn VN Launcher và thử lại. (" + ex.Message + ")", ex);
                 }
                 catch
                 {
@@ -703,31 +773,91 @@ namespace VNLauncherSetup
             sc.Save();
         }
 
+        public static bool TryParseSilentArgs(string[] args, out string targetDir)
+        {
+            targetDir = "";
+            if (args == null || args.Length == 0) return false;
+
+            bool silent = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = (args[i] ?? "").Trim();
+                if (a.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("/S", StringComparison.OrdinalIgnoreCase))
+                {
+                    silent = true;
+                    continue;
+                }
+                if (a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rest = a.Substring(3).Trim();
+                    // Support unquoted NSIS-style `/D=C:\My Folder` split across remaining tokens
+                    for (int j = i + 1; j < args.Length; j++)
+                    {
+                        string next = args[j] ?? "";
+                        if (next.StartsWith("/")) break;
+                        rest = string.IsNullOrEmpty(rest) ? next : (rest + " " + next);
+                        i = j;
+                    }
+                    targetDir = rest.Trim().Trim('"');
+                }
+                else if (silent && string.IsNullOrEmpty(targetDir) && !a.StartsWith("/"))
+                {
+                    targetDir = a.Trim().Trim('"');
+                }
+            }
+            return silent;
+        }
+
+        private static string ResolveSilentDefaultDir()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VNLauncher"))
+                {
+                    if (k != null)
+                    {
+                        string loc = k.GetValue("InstallLocation") as string;
+                        if (!string.IsNullOrWhiteSpace(loc))
+                            return loc;
+                    }
+                }
+            }
+            catch { }
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                ".vn_launcher"
+            );
+        }
+
         private static void SilentUpdate(string targetDir)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(targetDir))
                 {
-                    targetDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                        ".vn_launcher"
-                    );
+                    targetDir = ResolveSilentDefaultDir();
                 }
                 targetDir = NormalizePath(targetDir);
                 Directory.CreateDirectory(targetDir);
                 string targetExe = Path.Combine(targetDir, "VN Launcher.exe");
+                string targetDll = Path.Combine(targetDir, "WebView2Loader.dll");
 
-                StopTargetProcesses(targetExe, targetDir, 5);
+                bool sawProtectedProc = StopTargetProcesses(targetExe, targetDir, 5);
 
-                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói ứng dụng nhúng.");
-                WriteEmbeddedResourceSafely("WebView2Loader.dll", Path.Combine(targetDir, "WebView2Loader.dll"), "Thiếu WebView2Loader.dll trong gói cập nhật.");
+                WriteEmbeddedResourceSafely("VNLauncher.exe", targetExe, "Không tìm thấy gói ứng dụng nhúng.", sawProtectedProc);
+                WriteEmbeddedResourceSafely("WebView2Loader.dll", targetDll, "Thiếu WebView2Loader.dll trong gói cập nhật.", sawProtectedProc);
+                VerifyInstalledPair(targetExe, targetDll);
 
                 try
                 {
                     using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VNLauncher"))
                     {
-                        if (k != null) k.SetValue("DisplayVersion", AppVersion);
+                        if (k != null)
+                        {
+                            k.SetValue("DisplayVersion", AppVersion);
+                            k.SetValue("InstallLocation", targetDir);
+                        }
                     }
                 }
                 catch { }
@@ -743,10 +873,10 @@ namespace VNLauncherSetup
         [STAThread]
         public static void Main(string[] args)
         {
-            if (args != null && args.Length > 0 && args[0].Equals("/silent", StringComparison.OrdinalIgnoreCase))
+            string silentDir;
+            if (TryParseSilentArgs(args, out silentDir))
             {
-                string dir = args.Length > 1 ? args[1] : "";
-                SilentUpdate(dir);
+                SilentUpdate(silentDir);
                 return;
             }
             try { SetProcessDPIAware(); } catch { }

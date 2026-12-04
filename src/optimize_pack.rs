@@ -695,9 +695,11 @@ fn parse_archive_metadata<R: Read + std::io::Seek>(
 /// Reads complete dependency, version, loader, Java, and nested JAR-in-JAR metadata from inside a `.jar`,
 /// prioritizing `target_loader` on multi-loader JARs.
 pub fn parse_jar_metadata_for_loader(jar_path: &Path, target_loader: Option<&str>) -> Option<JarMetadata> {
-    let file = fs::File::open(jar_path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
-    parse_archive_metadata(&mut archive, target_loader, true)
+    crate::jar_cache::get_or_parse_with(jar_path, target_loader, || {
+        let file = fs::File::open(jar_path).ok()?;
+        let mut archive = zip::ZipArchive::new(file).ok()?;
+        parse_archive_metadata(&mut archive, target_loader, true)
+    })
 }
 
 /// Reads complete dependency, version, loader, Java, and nested JAR-in-JAR metadata from inside a `.jar`.
@@ -1465,7 +1467,10 @@ pub fn check_manifest_integrity(game_dir: &Path) -> ManifestIntegrityStatus {
     };
     let Ok(manifest) = serde_json::from_str::<OptimizeManifest>(&raw) else {
         return ManifestIntegrityStatus::Modified {
-            summary: "Tệp manifest bộ tối ưu bị hỏng định dạng.".to_string(),
+            summary: crate::ui::tr(
+                "Tệp manifest bộ tối ưu bị hỏng định dạng.",
+                "Optimizer manifest file is corrupted.",
+            ).to_string(),
         };
     };
     let mods_dir = game_dir.join("mods");
@@ -1477,17 +1482,29 @@ pub fn check_manifest_integrity(game_dir: &Path) -> ManifestIntegrityStatus {
             managed_names.insert(rec.filename.clone());
             let p = mods_dir.join(&rec.filename);
             if !p.is_file() {
-                issues.push(format!("thiếu hoặc đã tắt '{}'", rec.filename));
+                issues.push(crate::ui::tr_fmt(
+                    "thiếu hoặc đã tắt '{file}'",
+                    "missing or disabled '{file}'",
+                    &[("file", &rec.filename)],
+                ));
             } else if !rec.sha1.is_empty() {
                 if sha1_hex(&p).map(|h| !h.eq_ignore_ascii_case(&rec.sha1)).unwrap_or(true) {
-                    issues.push(format!("file '{}' đã bị thay đổi nội dung", rec.filename));
+                    issues.push(crate::ui::tr_fmt(
+                        "file '{file}' đã bị thay đổi nội dung",
+                        "file '{file}' was modified",
+                        &[("file", &rec.filename)],
+                    ));
                 }
             }
         }
     } else {
         for fname in &manifest.managed_files {
             if !mods_dir.join(fname).is_file() {
-                issues.push(format!("thiếu '{}'", fname));
+                issues.push(crate::ui::tr_fmt(
+                    "thiếu '{file}'",
+                    "missing '{file}'",
+                    &[("file", fname)],
+                ));
             }
         }
     }
@@ -1502,7 +1519,11 @@ pub fn check_manifest_integrity(game_dir: &Path) -> ManifestIntegrityStatus {
         }
     }
     if added_external > 0 {
-        issues.push(format!("có {} mod cài thêm bên ngoài bộ chuẩn", added_external));
+        issues.push(crate::ui::tr_fmt(
+            "có {count} mod cài thêm bên ngoài bộ chuẩn",
+            "{count} extra mod(s) installed outside the verified pack",
+            &[("count", &added_external.to_string())],
+        ));
     }
 
     if issues.is_empty() {
@@ -1511,9 +1532,10 @@ pub fn check_manifest_integrity(game_dir: &Path) -> ManifestIntegrityStatus {
         }
     } else {
         ManifestIntegrityStatus::Modified {
-            summary: format!(
-                "Thư mục mods đã thay đổi sau khi cài gói ({}) — không coi là nguyên bản bộ đã kiểm chứng.",
-                issues.join(", ")
+            summary: crate::ui::tr_fmt(
+                "Thư mục mods đã thay đổi sau khi cài gói ({issues}) — không coi là nguyên bản bộ đã kiểm chứng.",
+                "The mods folder changed after pack installation ({issues}) — no longer considered the verified original pack.",
+                &[("issues", &issues.join(", "))],
             ),
         }
     }
@@ -1685,7 +1707,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "HV67Kt1R", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-fabric.jar", "2ed66a7f5cf81c8f4b17a551a1f7371ef99a45f7", &["P7dR8mSH"]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "zLlqqiTA", "3.0.10+mc26.1.2", "appleskin-fabric-mc26.1.2-3.0.10.jar", "8100276373646b6740bf20be59e9d8ed7ba24579", &["P7dR8mSH"]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "Z8DASI8B", "fabric-2.6.22+26.1.2", "voicechat-fabric-2.6.22+26.1.2.jar", "6fc0c5a5e302828306019df148bdf157ea2007b4", &[]),
         pinned("mOgUt4GM", "modmenu", "Mod Menu", "ZJ6YTrMY", "18.0.2", "modmenu-18.0.2.jar", "8fa5f0c6e844f44bfd836197b680ee6ea0006bcd", &["P7dR8mSH", "eXts2L7r"]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "GFM8zh9J", "26.1.154+fabric", "cloth-config-26.1.154.jar", "832f9047bc4af13587709c74f7c37e1c8579d1eb", &[]),
         pinned("eXts2L7r", "placeholder-api", "Placeholder API", "b3IPAHgB", "3.0.0+26.1", "placeholder-api-3.0.0+26.1.jar", "c1ce548549ec4517b9393985cefc65389e6f36d8", &[]),
@@ -1703,7 +1724,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
     ];
 
@@ -1718,7 +1738,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
     ];
 
@@ -1739,7 +1758,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "HV67Kt1R", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-fabric.jar", "2ed66a7f5cf81c8f4b17a551a1f7371ef99a45f7", &["P7dR8mSH"]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "zLlqqiTA", "3.0.10+mc26.1.2", "appleskin-fabric-mc26.1.2-3.0.10.jar", "8100276373646b6740bf20be59e9d8ed7ba24579", &["P7dR8mSH"]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "Z8DASI8B", "fabric-2.6.22+26.1.2", "voicechat-fabric-2.6.22+26.1.2.jar", "6fc0c5a5e302828306019df148bdf157ea2007b4", &[]),
         pinned("mOgUt4GM", "modmenu", "Mod Menu", "ZJ6YTrMY", "18.0.2", "modmenu-18.0.2.jar", "8fa5f0c6e844f44bfd836197b680ee6ea0006bcd", &["P7dR8mSH", "eXts2L7r"]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "GFM8zh9J", "26.1.154+fabric", "cloth-config-26.1.154.jar", "832f9047bc4af13587709c74f7c37e1c8579d1eb", &[]),
         pinned("eXts2L7r", "placeholder-api", "Placeholder API", "b3IPAHgB", "3.0.0+26.1", "placeholder-api-3.0.0+26.1.jar", "c1ce548549ec4517b9393985cefc65389e6f36d8", &[]),
@@ -1760,7 +1778,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "DVeo5EO0", "v1.0.12-mc26.1.2", "fast-ip-ping-v1.0.12-mc26.1.2.jar", "1574649c322de9461fcd97289ca5564bc87d6e11", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "V6JHyPSD", "3.11.7", "dynamic-fps-3.11.7+minecraft-26.1.0-neoforge.jar", "2ebba7ae4153f168b056db885898fdda3d8af1eb", &[]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "i8MiVItH", "3.0.9+mc26.1", "appleskin-neoforge-mc26.1-3.0.9.jar", "a9837dd537524a4b6a78ec17be41f5af1fc59f92", &[]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "rVZ2FMgU", "neoforge-2.6.22+26.1.2", "voicechat-neoforge-2.6.22+26.1.2.jar", "10fe776a2646ec8157791d364eea45d103780764", &[]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "TimoYzse", "26.1.154+neoforge", "cloth-config-26.1.154.jar", "1700599980477b0ea72608bfdadee7bdde8b9b75", &[]),
     ];
 
@@ -1781,7 +1798,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "uA3MAgMy", "v1.0.12-mc26.2", "fast-ip-ping-v1.0.12-mc26.2.jar", "94fd6ea5f9f70bd385b2f0174e3856ca688b519f", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "pC2JjFw1", "3.11.9", "dynamic-fps-3.11.9+minecraft-26.2.0-fabric.jar", "e8cd9e4fbc6d42091faffc873b0801f1189ed6a5", &["P7dR8mSH"]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "uo5bAN1Y", "3.0.10+mc26.2", "appleskin-fabric-mc26.2-3.0.10.jar", "03a635bae2c5a5e66825a35ff130242752054b32", &["P7dR8mSH"]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "DKSq5wO6", "fabric-2.6.22+26.2", "voicechat-fabric-2.6.22+26.2.jar", "f36fca7d4d091421e55f2a22d4e3cd0f462082b9", &[]),
         pinned("mOgUt4GM", "modmenu", "Mod Menu", "iRo7AZXf", "20.0.3", "modmenu-20.0.3.jar", "9fc381627b471c18d67156e846228f51ff2ea5b4", &["eXts2L7r", "P7dR8mSH"]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "Nv3xnWXd", "26.2.155+fabric", "cloth-config-26.2.155.jar", "babcf16dbd15e09d326e21ffe85ab3f7d843ef9e", &[]),
         pinned("eXts2L7r", "placeholder-api", "Placeholder API", "NDqH16LT", "3.1.0-beta.1+26.2", "placeholder-api-3.1.0-beta.1+26.2.jar", "99b57ccc1d4323c4ef71887828dac25ce4ce2103", &[]),
@@ -1802,7 +1818,6 @@ pub fn default_combo_registry() -> Vec<ComboProfile> {
         pinned("9mtu0sUO", "fast-ip-ping", "Fast IP Ping", "uA3MAgMy", "v1.0.12-mc26.2", "fast-ip-ping-v1.0.12-mc26.2.jar", "94fd6ea5f9f70bd385b2f0174e3856ca688b519f", &[]),
         pinned("LQ3K71Q1", "dynamic-fps", "Dynamic FPS", "NIDCSqrK", "3.11.9", "dynamic-fps-3.11.9+minecraft-26.2.0-neoforge.jar", "32dfe949d65c30b963c52595a2eef69ab22a2fa5", &[]),
         pinned("EsAfCjCV", "appleskin", "AppleSkin", "slnk1Qah", "3.0.10+mc26.2", "appleskin-neoforge-mc26.2-3.0.10.jar", "f483838d9207591d0d38b12ef1f7a5af4936f79f", &[]),
-        pinned("9eGKb6K1", "simple-voice-chat", "Simple Voice Chat", "VzbpJP1i", "neoforge-2.6.22+26.2", "voicechat-neoforge-2.6.22+26.2.jar", "91994fab60072ba6a3fa56636953c266119e7862", &[]),
         pinned("9s6osm5g", "cloth-config", "Cloth Config API", "zErG1kOw", "26.2.155+neoforge", "cloth-config-26.2.155.jar", "6ea13f34b0fcdcc9299b766efa199dcc7cb73878", &[]),
     ];
 
@@ -4240,11 +4255,12 @@ versionRange="[1.21.1,1.21.2)"
             .count();
         assert_eq!(matched, 18, "Full 18 JARs for 1.21.11 Fabric must count 18/18, not 16/19");
 
-        // 2. MC 26.1 NeoForge pinned profile has 13 required mods, zero Fabric API, zero Fabric-only Bobby
+        // 2. MC 26.1 NeoForge pinned profile has 12 required mods, zero Fabric API, zero Fabric-only Bobby, zero Simple Voice Chat
         let v_neo261 = build_content_pack_view(&tmp, "26.1", ModLoader::NeoForge);
         assert!(!v_neo261.unsupported);
-        assert_eq!(v_neo261.required_mods.len(), 13);
+        assert_eq!(v_neo261.required_mods.len(), 12);
         assert!(!v_neo261.required_mods.iter().any(|m| m.slug == "fabric-api"));
+        assert!(!v_neo261.required_mods.iter().any(|m| m.slug == "simple-voice-chat"));
         assert!(!v_neo261.optional_mods.iter().any(|o| o.slug == "bobby"));
 
         // 3. MC 26.3 NeoForge keeps 11 coherent non-shader FPS mods (NO Iris, NO Fabric API) & Forge is unsupported

@@ -26,6 +26,7 @@ pub struct BytecodeInspectReport {
     pub truncated: bool,
     pub corrupted: bool,
     pub limit_note: Option<String>,
+    pub java_evidence: Option<String>,
 }
 
 /// Runs pre-launch diagnostics before starting Minecraft:
@@ -107,7 +108,12 @@ pub fn run_pre_launch_checks(
         }
 
         let declared_java = crate::modrinth::jar_required_java_major(&item.path);
-        let bc_report = inspect_jar_bytecode(&item.path, Some(required_java_major));
+        let bc_report = inspect_jar_bytecode_for_context(
+            &item.path,
+            Some(required_java_major),
+            Some(instance.loader),
+            Some(&instance.mc_version),
+        );
         if bc_report.corrupted {
             return Err(format!(
                 "File mod '{}' bị hỏng cấu trúc JAR/class ({}). Hãy tải lại hoặc tắt mod này trong tab Nội dung.",
@@ -129,14 +135,56 @@ pub fn run_pre_launch_checks(
         };
         if let Some(req_java) = effective_req {
             if req_java > required_java_major {
-                return Err(format!(
-                    "Mod '{}' yêu cầu Java {}+, nhưng phiên bản {} đang dùng Java {}. Hãy tắt hoặc thay bản cũ hơn của mod này trong tab Nội dung.",
-                    item.name, req_java, instance.mc_version, required_java_major
-                ));
+                // Forge/NeoForge `modLoader="lowcodefml"` packs datapacks/resources without loading Java classes.
+                // Some creators bundle an unused stub `Main.class` compiled with a newer JDK (e.g. JDK 21 on 1.20.1).
+                let codeless_on_fml = matches!(instance.loader, ModLoader::Forge | ModLoader::NeoForge)
+                    && is_codeless_lowcode_mod(&item.path);
+                if codeless_on_fml {
+                    warnings.push(format!(
+                        "Mod '{}' dùng lowcodefml (gói dữ liệu) nhưng chứa class mẫu biên dịch bằng Java {}; bỏ qua chặn để chạy trên Java {}.",
+                        item.name, req_java, required_java_major
+                    ));
+                } else {
+                    let evidence_note = match (declared_java, bc_report.java_evidence.as_deref()) {
+                        (Some(a), Some(ev)) => format!("Bằng chứng: metadata khai báo Java {}+ và {}.", a, ev),
+                        (Some(a), None) => format!("Bằng chứng: metadata mod khai báo depends.java >= {}.", a),
+                        (None, Some(ev)) => format!("Bằng chứng: {}.", ev),
+                        (None, None) => "Bằng chứng: bytecode bên trong JAR yêu cầu phiên bản Java cao hơn.".to_string(),
+                    };
+                    return Err(format!(
+                        "Minecraft {} đang dùng Java {}, nhưng mod '{}' (hoặc thành phần bên trong) yêu cầu Java {}+. {}\n\
+Lựa chọn xử lý:\n\
+• Giữ Java {}: vào Mod & Gói -> Đã cài để tắt hoặc gỡ '{}' (hoặc tự chọn bản khác đã xác minh tương thích Java {}).\n\
+• Hoặc dùng Java {}+ riêng cho phiên bản này: mở Cài đặt phiên bản -> Nâng cao -> Java riêng (các phiên bản khác giữ nguyên; cần kiểm tra các mod còn lại có tương thích Java {} không).",
+                        instance.mc_version,
+                        required_java_major,
+                        item.name,
+                        req_java,
+                        evidence_note,
+                        required_java_major,
+                        item.name,
+                        required_java_major,
+                        req_java,
+                        req_java
+                    ));
+                }
             }
         }
 
-        if let Some(ref detected_loader) = item.loader_hint {
+        let supported_loaders = crate::modrinth::detect_jar_supported_loaders(&item.path);
+        let mismatch_label: Option<String> = if !supported_loaders.is_empty() {
+            let target_key = match instance.loader {
+                ModLoader::Fabric => "fabric",
+                ModLoader::Forge => "forge",
+                ModLoader::NeoForge => "neoforge",
+                ModLoader::Vanilla => "vanilla",
+            };
+            if instance.loader == ModLoader::Vanilla || !supported_loaders.iter().any(|l| l == target_key) {
+                Some(supported_loaders.join("/"))
+            } else {
+                None
+            }
+        } else if let Some(ref detected_loader) = item.loader_hint {
             let mismatch = match instance.loader {
                 ModLoader::Forge => detected_loader == "fabric",
                 ModLoader::NeoForge => detected_loader == "fabric",
@@ -144,13 +192,20 @@ pub fn run_pre_launch_checks(
                 ModLoader::Vanilla => true,
             };
             if mismatch {
-                warnings.push(format!(
-                    "Mod '{}' dành cho {} nhưng phiên bản này đang dùng {}.",
-                    item.name,
-                    detected_loader,
-                    instance.loader.label()
-                ));
+                Some(detected_loader.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(detected_loader) = mismatch_label {
+            warnings.push(format!(
+                "Mod '{}' dành cho {} nhưng phiên bản này đang dùng {}.",
+                item.name,
+                detected_loader,
+                instance.loader.label()
+            ));
         }
     }
 
@@ -174,16 +229,113 @@ pub fn run_pre_launch_checks(
     })
 }
 
+pub(crate) fn is_codeless_lowcode_mod(jar_path: &Path) -> bool {
+    let Ok(file) = fs::File::open(jar_path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    for meta_path in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        if let Ok(mut entry) = archive.by_name(meta_path) {
+            let mut buf = String::new();
+            if entry.read_to_string(&mut buf).is_ok() {
+                let normalized: String = buf.chars().filter(|c| !c.is_whitespace()).collect();
+                let lower = normalized.to_ascii_lowercase();
+                if lower.contains("modloader=\"lowcodefml\"") || lower.contains("modloader='lowcodefml'") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn parse_multi_release_bucket(entry_name: &str) -> Option<u32> {
     let rest = entry_name.strip_prefix("META-INF/versions/")?;
     let ver_seg = rest.split('/').next()?;
     ver_seg.parse::<u32>().ok()
 }
 
+#[derive(Clone, Copy)]
+struct LoaderClassFilter {
+    target_loader: ModLoader,
+    jar_supports_target: bool,
+    skip_neoforge_fml: bool,
+}
+
+/// Skips loader-specific package subtrees of other loaders in universal multi-loader JARs
+/// (for example NeoForge 26+ `fancy_mod_loader` Java 25 classes when launching Forge 1.20.1 on Java 17).
+fn should_skip_loader_class(entry_name: &str, filter: &LoaderClassFilter) -> bool {
+    if !filter.jar_supports_target {
+        return false;
+    }
+    let normalized = entry_name.replace('\\', "/");
+    let pkg_path = if let Some(rest) = normalized.strip_prefix("META-INF/versions/") {
+        rest.split_once('/').map(|(_, tail)| tail).unwrap_or(rest)
+    } else {
+        normalized.as_str()
+    };
+    let Some((dir_only, _)) = pkg_path.rsplit_once('/') else {
+        return false;
+    };
+    for seg in dir_only.split('/') {
+        let s = seg.to_ascii_lowercase();
+        match filter.target_loader {
+            ModLoader::Forge => {
+                if matches!(s.as_str(), "neoforge" | "fabric" | "quilt" | "fancy_mod_loader") {
+                    return true;
+                }
+            }
+            ModLoader::Fabric => {
+                if matches!(
+                    s.as_str(),
+                    "forge" | "forgelike" | "lexforge" | "neoforge" | "quilt" | "modlauncher" | "fancy_mod_loader"
+                ) {
+                    return true;
+                }
+            }
+            ModLoader::NeoForge => {
+                if matches!(s.as_str(), "forge" | "lexforge" | "fabric" | "quilt") {
+                    return true;
+                }
+                if filter.skip_neoforge_fml && s == "fancy_mod_loader" {
+                    return true;
+                }
+            }
+            ModLoader::Vanilla => {}
+        }
+    }
+    false
+}
+
+fn parse_nested_fabric_java_req<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<(Option<String>, u32)> {
+    let mut entry = archive.by_name("fabric.mod.json").ok()?;
+    let mut raw = String::new();
+    entry.read_to_string(&mut raw).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let sub_id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
+    let java_val = v.get("depends").and_then(|d| d.get("java"))?;
+    let parse_one = |s: &str| -> Option<u32> {
+        let digits: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|&n| (8..=99).contains(&n))
+    };
+    let req = match java_val {
+        serde_json::Value::String(s) => parse_one(s),
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str().and_then(parse_one)).max(),
+        _ => None,
+    }?;
+    Some((sub_id, req))
+}
+
 fn inspect_archive_bytecode<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     target_java: Option<u32>,
+    filter: Option<LoaderClassFilter>,
     depth: usize,
+    source_hint: Option<&str>,
     budget_bytes: &mut u64,
     total_classes: &mut usize,
     total_entries: &mut usize,
@@ -191,7 +343,25 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
     truncated: &mut bool,
     corrupted: &mut bool,
     note: &mut Option<String>,
+    java_evidence: &mut Option<String>,
 ) {
+    let mut nested_sub_id: Option<String> = None;
+    if depth > 0 {
+        if let Some((sub_id, dep_java)) = parse_nested_fabric_java_req(archive) {
+            nested_sub_id = sub_id.clone();
+            if target_java.is_none_or(|tj| dep_java > tj)
+                && max_java.is_none_or(|cur| dep_java > cur)
+            {
+                *max_java = Some(dep_java);
+                let jar_lbl = source_hint.unwrap_or("nested.jar");
+                let sub_lbl = sub_id.as_deref().unwrap_or("sub-mod");
+                *java_evidence = Some(format!(
+                    "sub-mod '{}' trong '{}' khai báo depends.java >= {}",
+                    sub_lbl, jar_lbl, dep_java
+                ));
+            }
+        }
+    }
     for i in 0..archive.len() {
         *total_entries += 1;
         if *total_entries > MAX_ZIP_ENTRIES || *total_classes >= MAX_CLASS_FILES {
@@ -229,7 +399,9 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
                         inspect_archive_bytecode(
                             &mut nested_zip,
                             target_java,
+                            filter,
                             depth + 1,
+                            Some(&name),
                             budget_bytes,
                             total_classes,
                             total_entries,
@@ -237,6 +409,7 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
                             truncated,
                             corrupted,
                             note,
+                            java_evidence,
                         );
                     } else {
                         *corrupted = true;
@@ -256,6 +429,11 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
 
         if !name.ends_with(".class") || name == "module-info.class" {
             continue;
+        }
+        if let Some(f) = filter {
+            if should_skip_loader_class(&name, &f) {
+                continue;
+            }
         }
 
         let mr_bucket = parse_multi_release_bucket(&name);
@@ -282,7 +460,26 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
                         (Some(bucket), None) => java_major > bucket, // Only flag mislabeled higher bytecode in lower bucket
                     };
                     if counts_as_required {
-                        *max_java = Some(max_java.map_or(java_major, |c| c.max(java_major)));
+                        let prev = *max_java;
+                        let next = prev.map_or(java_major, |c| c.max(java_major));
+                        *max_java = Some(next);
+                        if prev.is_none_or(|p| java_major > p) || java_evidence.is_none() {
+                            *java_evidence = Some(if let Some(jar_name) = source_hint {
+                                if let Some(ref sid) = nested_sub_id {
+                                    format!(
+                                        "sub-mod '{}' trong '{}' (bytecode Java {}, vd: {})",
+                                        sid, jar_name, java_major, name
+                                    )
+                                } else {
+                                    format!(
+                                        "JAR lồng '{}' (bytecode Java {}, vd: {})",
+                                        jar_name, java_major, name
+                                    )
+                                }
+                            } else {
+                                format!("class gốc '{}' (bytecode Java {})", name, java_major)
+                            });
+                        }
                     }
                 } else {
                     *corrupted = true;
@@ -303,8 +500,14 @@ fn inspect_archive_bytecode<R: Read + std::io::Seek>(
     }
 }
 
-/// Inspects JAR bytecode (all classes up to generous resource bounds, nested JARs, and JEP-238 multi-release semantics), cached by `(path, len, mtime, target_java)`.
-pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> BytecodeInspectReport {
+/// Inspects JAR bytecode scoped to an instance's loader and Minecraft version,
+/// skipping inactive platform subtrees inside universal multi-loader JARs.
+pub fn inspect_jar_bytecode_for_context(
+    jar_path: &Path,
+    target_java: Option<u32>,
+    target_loader: Option<ModLoader>,
+    target_mc: Option<&str>,
+) -> BytecodeInspectReport {
     static CACHE: OnceLock<Mutex<HashMap<String, BytecodeInspectReport>>> = OnceLock::new();
     let cache_key = fs::metadata(jar_path).ok().map(|m| {
         let mtime = m
@@ -314,11 +517,13 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         format!(
-            "{}|{}|{}|{:?}",
+            "{}|{}|{}|{:?}|{:?}|{}",
             jar_path.to_string_lossy().to_lowercase(),
             m.len(),
             mtime,
-            target_java
+            target_java,
+            target_loader.map(|l| l.label()),
+            target_mc.unwrap_or("")
         )
     });
     if let Some(ref key) = cache_key {
@@ -336,6 +541,7 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
                 truncated: false,
                 corrupted: true,
                 limit_note: Some("không mở được tệp JAR".to_string()),
+                java_evidence: None,
             };
         };
         let Ok(mut archive) = zip::ZipArchive::new(file) else {
@@ -345,8 +551,30 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
                 truncated: false,
                 corrupted: true,
                 limit_note: Some("cấu trúc ZIP/JAR bị hỏng".to_string()),
+                java_evidence: None,
             };
         };
+        let filter = target_loader.map(|tl| {
+            let (detected_loaders, has_modlauncher_pkg) =
+                crate::modrinth::detect_archive_loaders(&mut archive);
+            let target_key = match tl {
+                ModLoader::Fabric => "fabric",
+                ModLoader::Forge => "forge",
+                ModLoader::NeoForge => "neoforge",
+                ModLoader::Vanilla => "vanilla",
+            };
+            let jar_supports_target = detected_loaders.iter().any(|l| l == target_key);
+            let skip_neoforge_fml = matches!(tl, ModLoader::NeoForge)
+                && jar_supports_target
+                && has_modlauncher_pkg
+                && (target_mc.is_some_and(|mc| mc.starts_with("1."))
+                    || target_java.unwrap_or(99) < 25);
+            LoaderClassFilter {
+                target_loader: tl,
+                jar_supports_target,
+                skip_neoforge_fml,
+            }
+        });
         let mut budget_bytes = MAX_NESTED_BYTES;
         let mut total_classes = 0usize;
         let mut total_entries = 0usize;
@@ -354,10 +582,13 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
         let mut truncated = false;
         let mut corrupted = false;
         let mut note: Option<String> = None;
+        let mut java_evidence: Option<String> = None;
         inspect_archive_bytecode(
             &mut archive,
             target_java,
+            filter,
             0,
+            None,
             &mut budget_bytes,
             &mut total_classes,
             &mut total_entries,
@@ -365,6 +596,7 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
             &mut truncated,
             &mut corrupted,
             &mut note,
+            &mut java_evidence,
         );
         BytecodeInspectReport {
             required_java: max_java,
@@ -372,6 +604,7 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
             truncated,
             corrupted,
             limit_note: note,
+            java_evidence,
         }
     })();
 
@@ -383,6 +616,38 @@ pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> Byteco
         map.insert(key, report.clone());
     }
     report
+}
+
+/// Inspects JAR bytecode (all classes up to generous resource bounds, nested JARs, and JEP-238 multi-release semantics), cached by `(path, len, mtime, target_java)`.
+pub fn inspect_jar_bytecode(jar_path: &Path, target_java: Option<u32>) -> BytecodeInspectReport {
+    inspect_jar_bytecode_for_context(jar_path, target_java, None, None)
+}
+
+/// Returns `(required_java, evidence_summary)` if the mod JAR requires a Java major version
+/// higher than `target_java`. Safe to call from UI threads because `inspect_jar_bytecode_for_context`
+/// is memoized by `(path, len, mtime, target_java, loader, mc)`.
+pub fn inspect_mod_java_requirement(
+    jar_path: &Path,
+    target_java: u32,
+    loader: ModLoader,
+    mc_version: &str,
+) -> Option<(u32, Option<String>)> {
+    let declared = crate::modrinth::jar_required_java_major(jar_path);
+    let bc = inspect_jar_bytecode_for_context(jar_path, Some(target_java), Some(loader), Some(mc_version));
+    let req = match (declared, bc.required_java) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }?;
+    if req <= target_java {
+        return None;
+    }
+    let ev = match (declared, bc.java_evidence) {
+        (Some(a), Some(b)) => Some(format!("metadata Java {}+ và {}", a, b)),
+        (Some(a), None) => Some(format!("metadata depends.java >= {}", a)),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    Some((req, ev))
 }
 
 /// Inspects JAR bytecode headers (including nested JARs, respecting multi-release semantics) to detect required Java version.
@@ -643,6 +908,293 @@ mod tests {
         assert!(active_lib.exists(), "Preflight must NEVER delete an actively downloading JAR");
         assert!(broken.is_empty(), "Active .part sibling must not be queued for deletion");
         assert!(warns.iter().any(|w| w.contains("đang được tiến trình khác tải")));
+
+        // 7. Forge `modLoader="lowcodefml"` codeless datapack JAR with unused Java 21 stub Main.class must NOT block 1.20.1 (Java 17)
+        let inst_forge = InstanceConfig::new("LowcodeTest", "1.20.1", ModLoader::Forge);
+        let mut cfg_lc = LauncherConfig::default();
+        cfg_lc.custom_data_dir = base.to_string_lossy().to_string();
+        let lc_mods_dir = cfg_lc.instance_game_dir(&inst_forge.id).join("mods");
+        fs::create_dir_all(&lc_mods_dir).unwrap();
+        let lc_jar = lc_mods_dir.join("ATi Structures Default V1.4.2 (1.20+).jar");
+        {
+            let f = fs::File::create(&lc_jar).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("META-INF/mods.toml", opts).unwrap();
+            zw.write_all(b"modLoader=\"lowcodefml\"\nloaderVersion=\"[1,)\"\n[[mods]]\nmodId=\"atistructures\"\nversion=\"1.4.0\"\n").unwrap();
+            zw.start_file("ati/structures/Main.class", opts).unwrap();
+            zw.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65]).unwrap(); // Java 21 stub
+            zw.finish().unwrap();
+        }
+        let fake_java = PathBuf::from(file!());
+        let status = Arc::new(Mutex::new(String::new()));
+        let diag_ok = run_pre_launch_checks(&cfg_lc, &inst_forge, 17, &fake_java, &status)
+            .expect("lowcodefml codeless mod should warn instead of blocking Java 17 launch");
+        assert!(diag_ok.warnings.iter().any(|w| w.contains("lowcodefml")));
+
+        // 8. Two separate Forge mods whose [[dependencies.*]] mention modId="forge" must NEVER trigger false duplicate ID 'forge'
+        let lb_jar = lc_mods_dir.join("Loot Beams Refork-forge-1.20.1-3.4.7.jar");
+        let tc_jar = lc_mods_dir.join("Tooltips Core-forge-1.20.1-0.1.0.jar");
+        for (p, mid, name) in [
+            (&lb_jar, "lootbeams", "Loot Beams Refork"),
+            (&tc_jar, "tooltipscore", "Tooltips Core"),
+        ] {
+            let f = fs::File::create(p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("META-INF/mods.toml", opts).unwrap();
+            let toml = format!(
+                "modLoader=\"javafml\"\nloaderVersion=\"[47,)\"\n[[dependencies.{0}]]\nmodId=\"forge\"\nmandatory=true\nversionRange=\"[47,)\"\n[[mods]]\nmodId=\"{0}\" #mandatory\nversion=\"1.0.0\"\ndisplayName=\"{1}\"\n",
+                mid, name
+            );
+            zw.write_all(toml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let diag_multi_forge = run_pre_launch_checks(&cfg_lc, &inst_forge, 17, &fake_java, &status)
+            .expect("Separate Forge mods mentioning modId='forge' in dependencies must pass duplicate modId check");
+        assert!(diag_multi_forge.warnings.iter().any(|w| w.contains("lowcodefml")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_universal_multiloader_jar_preloading_tricks_layout_and_single_loader_block() {
+        let base = std::env::temp_dir().join("vn_diag_universal_multiloader_test");
+        let _ = fs::remove_dir_all(&base);
+        let mut cfg = LauncherConfig::default();
+        cfg.custom_data_dir = base.to_string_lossy().to_string();
+        let fake_java = PathBuf::from(file!());
+        let status = Arc::new(Mutex::new(String::new()));
+
+        let make_class = |major: u16| -> Vec<u8> {
+            let mut cls = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0];
+            cls[6..8].copy_from_slice(&major.to_be_bytes());
+            cls
+        };
+        // Nested Java 8 library jar inside META-INF/jars/
+        let mut nested_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut nz = zip::ZipWriter::new(&mut nested_buf);
+            nz.start_file(
+                "net/lenni0451/reflect/Reflect.class",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            nz.write_all(&make_class(52)).unwrap(); // Java 8
+            nz.finish().unwrap();
+        }
+        let nested_bytes = nested_buf.into_inner();
+
+        let write_universal = |dir: &Path, name: &str| {
+            fs::create_dir_all(dir).unwrap();
+            let f = fs::File::create(dir.join(name)).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("fabric.mod.json", opt).unwrap();
+            z.write_all(br#"{"id":"preloading_tricks","version":"3.7.3","depends":{"fabricloader":">=0.19","minecraft":">=1.20.1","fabric-api":"*"}}"#).unwrap();
+            z.start_file("META-INF/neoforge.mods.toml", opt).unwrap();
+            z.write_all(b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"preloading_tricks\"\nversion=\"3.7.3\"\n").unwrap();
+            z.start_file("META-INF/services/net.minecraftforge.forgespi.locating.IModLocator", opt).unwrap();
+            z.write_all(b"settingdust.preloading_tricks.forge.ForgeLocator\n").unwrap();
+            z.start_file("META-INF/services/net.neoforged.neoforgespi.locating.IModLocator", opt).unwrap();
+            z.write_all(b"settingdust.preloading_tricks.neoforge.modlauncher.NeoLocator\n").unwrap();
+
+            for cls_path in [
+                "settingdust/preloading_tricks/api/Api.class",
+                "settingdust/preloading_tricks/util/Util.class",
+                "settingdust/preloading_tricks/fabric/FabricInit.class",
+                "settingdust/preloading_tricks/forge/ForgeLocator.class",
+                "settingdust/preloading_tricks/forgelike/BaseLocator.class",
+                "settingdust/preloading_tricks/modlauncher/CommonML.class",
+            ] {
+                z.start_file(cls_path, opt).unwrap();
+                z.write_all(&make_class(61)).unwrap(); // Java 17
+            }
+            z.start_file("settingdust/preloading_tricks/neoforge/modlauncher/NeoLocator.class", opt).unwrap();
+            z.write_all(&make_class(65)).unwrap(); // Java 21
+            z.start_file("settingdust/preloading_tricks/neoforge/fancy_mod_loader/Fml26Locator.class", opt).unwrap();
+            z.write_all(&make_class(69)).unwrap(); // Java 25
+            z.start_file("META-INF/jars/Reflect-1.6.3.jar", opt).unwrap();
+            z.write_all(&nested_bytes).unwrap();
+            z.finish().unwrap();
+        };
+
+        // 1. Forge 1.20.1 (Java 17) must PASS with 0 errors and 0 loader/Java mismatch warnings
+        let mut inst_forge = InstanceConfig::new("MC 1.20.1 Forge", "1.20.1", ModLoader::Forge);
+        inst_forge.ram_mb = 512;
+        let forge_jar = cfg.instance_game_dir(&inst_forge.id).join("mods").join("preloading-tricks-3.7.3.jar");
+        write_universal(forge_jar.parent().unwrap(), "preloading-tricks-3.7.3.jar");
+        assert_eq!(
+            crate::modrinth::detect_jar_supported_loaders(&forge_jar),
+            vec!["fabric".to_string(), "forge".to_string(), "neoforge".to_string()]
+        );
+        let rep_forge = run_pre_launch_checks(&cfg, &inst_forge, 17, &fake_java, &status)
+            .expect("Universal multi-loader JAR must pass Forge 1.20.1 Java 17 pre-launch check");
+        assert!(
+            !rep_forge.warnings.iter().any(|w| w.contains("dành cho ") || w.contains("Java")),
+            "Universal JAR supporting Forge should have no loader/Java mismatch warnings, got: {:?}",
+            rep_forge.warnings
+        );
+
+        // 2. NeoForge 1.21.11 (Java 21) must PASS (keeps neoforge/modlauncher Java 21, skips neoforge/fancy_mod_loader Java 25)
+        let mut inst_neo = InstanceConfig::new("MC 1.21.11 NeoForge", "1.21.11", ModLoader::NeoForge);
+        inst_neo.ram_mb = 512;
+        write_universal(
+            &cfg.instance_game_dir(&inst_neo.id).join("mods"),
+            "preloading-tricks-3.7.3.jar",
+        );
+        let rep_neo = run_pre_launch_checks(&cfg, &inst_neo, 21, &fake_java, &status)
+            .expect("Universal multi-loader JAR must pass NeoForge 1.21.11 Java 21 without Java 25 FML block");
+        assert!(
+            !rep_neo.warnings.iter().any(|w| w.contains("dành cho ") || w.contains("Java")),
+            "Unexpected NeoForge warnings: {:?}",
+            rep_neo.warnings
+        );
+
+        // 3. Fabric 1.20.1 (Java 17) must PASS
+        let mut inst_fabric = InstanceConfig::new("MC 1.20.1 Fabric", "1.20.1", ModLoader::Fabric);
+        inst_fabric.ram_mb = 512;
+        write_universal(
+            &cfg.instance_game_dir(&inst_fabric.id).join("mods"),
+            "preloading-tricks-3.7.3.jar",
+        );
+        let rep_fabric = run_pre_launch_checks(&cfg, &inst_fabric, 17, &fake_java, &status)
+            .expect("Universal multi-loader JAR must pass Fabric 1.20.1 Java 17");
+        assert!(
+            !rep_fabric.warnings.iter().any(|w| w.contains("dành cho ") || w.contains("Java")),
+            "Unexpected Fabric warnings: {:?}",
+            rep_fabric.warnings
+        );
+
+        // 4. Single-loader Forge Java 25 mod on Forge 1.20.1 (Java 17) MUST STILL BLOCK
+        let inst_bad_forge = InstanceConfig::new("Bad Forge", "1.20.1", ModLoader::Forge);
+        let bad_mods = cfg.instance_game_dir(&inst_bad_forge.id).join("mods");
+        fs::create_dir_all(&bad_mods).unwrap();
+        {
+            let f = fs::File::create(bad_mods.join("forge-java25-only.jar")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/mods.toml", opt).unwrap();
+            z.write_all(b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"forgejava25\"\nversion=\"1.0\"\n").unwrap();
+            z.start_file("com/example/forge/OnlyForge25.class", opt).unwrap();
+            z.write_all(&make_class(69)).unwrap(); // Java 25
+            z.finish().unwrap();
+        }
+        let err_bad = run_pre_launch_checks(&cfg, &inst_bad_forge, 17, &fake_java, &status)
+            .expect_err("Real Java 25 Forge-only mod on Java 17 must still be blocked");
+        assert!(err_bad.contains("Java 25+"), "Unexpected error message: {err_bad}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_diagnostics_nested_submod_java25_and_instance_isolation() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("vn_diag_nested_j25_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut cfg = LauncherConfig::default();
+        cfg.custom_data_dir = base.to_string_lossy().to_string();
+
+        let make_class = |major: u16| -> Vec<u8> {
+            let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00];
+            b.extend_from_slice(&major.to_be_bytes());
+            b
+        };
+
+        let mut inst_a = InstanceConfig::new("MC 1.21.11 A", "1.21.11", ModLoader::Fabric);
+        inst_a.ram_mb = 512;
+        let mut inst_b = InstanceConfig::new("MC 1.21.11 B", "1.21.11", ModLoader::Fabric);
+        inst_b.ram_mb = 512;
+        let mods_a = cfg.instance_game_dir(&inst_a.id).join("mods");
+        fs::create_dir_all(&mods_a).unwrap();
+
+        // 1. Outer metadata Java 21, root class Java 21, nested sub-mod Java 25 (like C2ME)
+        let nested_jar_bytes = {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let opt = zip::write::SimpleFileOptions::default();
+                zw.start_file("fabric.mod.json", opt).unwrap();
+                zw.write_all(br#"{"schemaVersion":1,"id":"c2me-opts-natives-math","version":"0.4.0","depends":{"java":">=25"}}"#).unwrap();
+                zw.start_file("com/ishland/c2me/opts/natives_math/ModuleEntryPoint.class", opt).unwrap();
+                zw.write_all(&make_class(69)).unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        let c2me_like = mods_a.join("c2me-like.jar");
+        {
+            let f = fs::File::create(&c2me_like).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opt).unwrap();
+            zw.write_all(br#"{"schemaVersion":1,"id":"c2me","version":"0.4.0","depends":{"java":">=21","minecraft":"=1.21.11"}}"#).unwrap();
+            zw.start_file("com/ishland/c2me/C2MEMod.class", opt).unwrap();
+            zw.write_all(&make_class(65)).unwrap(); // Java 21
+            zw.start_file("META-INF/jars/c2me-fabric-opts-natives-math.jar", opt).unwrap();
+            zw.write_all(&nested_jar_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let fake_java = base.join("javaw.exe");
+        fs::write(&fake_java, b"stub").unwrap();
+        let status = Arc::new(Mutex::new(String::new()));
+        let err = run_pre_launch_checks(&cfg, &inst_a, 21, &fake_java, &status)
+            .expect_err("Nested Java 25 sub-mod must block Java 21 launch");
+        assert!(err.contains("Minecraft 1.21.11 đang dùng Java 21"), "Got: {err}");
+        assert!(err.contains("Java 25+"), "Got: {err}");
+        assert!(err.contains("c2me-opts-natives-math"), "Must show sub-mod evidence: {err}");
+        assert!(!err.contains("sai bản Minecraft"), "Must not blame MC version: {err}");
+        assert!(!err.contains("thay bản cũ hơn"), "Must not promise older version: {err}");
+
+        // 2. Multi-release JAR (root Java 21 + META-INF/versions/25/Opt.class) must PASS on Java 21
+        let mr_jar = mods_a.join("mr-ok.jar");
+        {
+            let f = fs::File::create(&mr_jar).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            zw.start_file("pkg/Main.class", opt).unwrap();
+            zw.write_all(&make_class(65)).unwrap();
+            zw.start_file("META-INF/versions/25/pkg/Opt.class", opt).unwrap();
+            zw.write_all(&make_class(69)).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            inspect_mod_java_requirement(&mr_jar, 21, ModLoader::Fabric, "1.21.11").is_none(),
+            "Multi-release Java 25 optional class must pass on Java 21"
+        );
+
+        // 3. Normal Java 21 mod passes on Java 21
+        let j21_jar = mods_a.join("normal-j21.jar");
+        {
+            let f = fs::File::create(&j21_jar).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            zw.start_file("fabric.mod.json", opt).unwrap();
+            zw.write_all(br#"{"schemaVersion":1,"id":"normal21","version":"1.0","depends":{"java":">=21"}}"#).unwrap();
+            zw.start_file("pkg/Normal.class", opt).unwrap();
+            zw.write_all(&make_class(65)).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            inspect_mod_java_requirement(&j21_jar, 21, ModLoader::Fabric, "1.21.11").is_none(),
+            "Java 21 mod must pass on Java 21"
+        );
+
+        // 4. Per-instance custom Java path on inst_a must NOT affect inst_b
+        let fake_j25_dir = cfg.runtimes_dir().join("java-25").join("bin");
+        fs::create_dir_all(&fake_j25_dir).unwrap();
+        let fake_j25 = fake_j25_dir.join("javaw.exe");
+        fs::write(&fake_j25, b"stub").unwrap();
+        inst_a.java_path = fake_j25.to_string_lossy().to_string();
+        let (maj_b, _) = crate::java::resolve_instance_java_info(
+            &cfg.runtimes_dir(),
+            &cfg.shared_dir(),
+            &inst_b.mc_version,
+            &inst_b.java_path,
+            &cfg.custom_java_path,
+        );
+        assert_eq!(maj_b, 21, "Other instance must remain on default Java 21");
 
         let _ = fs::remove_dir_all(&base);
     }

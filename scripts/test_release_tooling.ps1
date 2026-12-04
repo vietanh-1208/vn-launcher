@@ -108,6 +108,8 @@ try {
         throw "package_final_release.ps1 -StageSourceOnly failed."
     }
 
+    $cargoTomlText = Get-Content -LiteralPath (Join-Path $RepoFull "Cargo.toml") -Raw
+    $pkgVer = ([regex]::Match($cargoTomlText, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
     $mustExist = @(
         (Join-Path $dryOut "Source\Cargo.toml"),
         (Join-Path $dryOut "Source\Cargo.lock"),
@@ -117,7 +119,7 @@ try {
         (Join-Path $dryOut "Source\.cargo\config.toml"),
         (Join-Path $dryOut "Source\README.md"),
         (Join-Path $dryOut "Source\LICENSE"),
-        (Join-Path $dryOut "VN-Launcher-v2.6.0-Source.zip"),
+        (Join-Path $dryOut "VN-Launcher-v$pkgVer-Source.zip"),
         (Join-Path $dryOut "SHA256SUMS.txt"),
         (Join-Path $dryOut "RELEASE_NOTES.md")
     )

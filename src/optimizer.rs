@@ -130,9 +130,9 @@ pub enum EffectiveProfile {
 impl EffectiveProfile {
     pub fn label(&self) -> &'static str {
         match self {
-            EffectiveProfile::Low => "Máy yếu (Potato PC)",
-            EffectiveProfile::Balanced => "Tầm trung (Balanced)",
-            EffectiveProfile::High => "Máy khỏe (High-End)",
+            EffectiveProfile::Low => crate::ui::tr("Máy yếu (Potato PC)", "Low (Potato PC)"),
+            EffectiveProfile::Balanced => crate::ui::tr("Tầm trung (Balanced)", "Balanced"),
+            EffectiveProfile::High => crate::ui::tr("Máy khỏe (High-End)", "High-End"),
         }
     }
 }
@@ -315,10 +315,14 @@ pub fn build_jvm_args(
 
     let ram = instance.ram_mb.max(1024);
     let eff = resolve_profile(instance.optimization_profile, hw);
-    let xms = match eff {
-        EffectiveProfile::Low => ram.min(512),
-        EffectiveProfile::Balanced => ram.min(1024),
-        EffectiveProfile::High => ram.min(2048),
+    let xms = if instance.afk_mode {
+        ram.min(256)
+    } else {
+        match eff {
+            EffectiveProfile::Low => ram.min(512),
+            EffectiveProfile::Balanced => ram.min(1024),
+            EffectiveProfile::High => ram.min(2048),
+        }
     };
     let mut args = Vec::new();
     if !custom_has_xmx {
@@ -333,7 +337,16 @@ pub fn build_jvm_args(
     }
 
     if !custom_has_gc {
-        if instance.use_zgc && java_major >= 21 {
+        if instance.afk_mode {
+            // Ultra-light single-thread SerialGC minimizes idle CPU & RAM footprint across multiple AFK tabs
+            for a in [
+                "-XX:+UseSerialGC",
+                "-XX:MinHeapFreeRatio=10",
+                "-XX:MaxHeapFreeRatio=20",
+            ] {
+                args.push(a.into());
+            }
+        } else if instance.use_zgc && java_major >= 21 {
             args.push("-XX:+UseZGC".into());
             if java_major < 23 {
                 args.push("-XX:+ZGenerational".into());
@@ -452,8 +465,6 @@ pub fn optimize_graphics_options(
 ) -> Result<EffectiveProfile, String> {
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
     let eff = resolve_profile(profile, hw);
-    let options = game_dir.join("options.txt");
-    let existing = fs::read_to_string(&options).unwrap_or_default();
 
     let has_view_mod = fs::read_dir(game_dir.join("mods"))
         .ok()
@@ -508,6 +519,42 @@ pub fn optimize_graphics_options(
         ],
     };
 
+    upsert_options_txt(game_dir, presets, Some((has_view_mod, eff)))?;
+    Ok(eff)
+}
+
+const AFK_OPTIONS_PRESETS: &[(&str, &str)] = &[
+    ("renderDistance", "2"),
+    ("simulationDistance", "2"),
+    ("enableVsync", "false"),
+    ("maxFps", "15"),
+    ("graphicsMode", "0"),
+    ("renderClouds", "\"false\""),
+    ("entityDistanceScaling", "0.5"),
+    ("entityShadows", "false"),
+    ("biomeBlendRadius", "0"),
+    ("ao", "0"),
+    ("mipmapLevels", "0"),
+    ("particles", "2"),
+    ("pauseOnLostFocus", "false"),
+    ("soundCategory_master", "0.0"),
+];
+
+/// Applies minimal AFK/multi-tab settings in-place (muted audio, 15 FPS, 2 chunks, pauseOnLostFocus:false).
+/// Called only when `instance.afk_mode` is enabled.
+pub fn apply_afk_graphics_options(game_dir: &Path) -> Result<(), String> {
+    upsert_options_txt(game_dir, AFK_OPTIONS_PRESETS, None)
+}
+
+fn upsert_options_txt(
+    game_dir: &Path,
+    presets: &[(&str, &str)],
+    preserve_high_rd: Option<(bool, EffectiveProfile)>,
+) -> Result<(), String> {
+    fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
+    let options = game_dir.join("options.txt");
+    let existing = fs::read_to_string(&options).unwrap_or_default();
+
     let mut seen = vec![false; presets.len()];
     let mut lines: Vec<String> = Vec::new();
     for raw_line in existing.lines() {
@@ -516,13 +563,15 @@ pub fn optimize_graphics_options(
             for (idx, (pk, pv)) in presets.iter().enumerate() {
                 if k == *pk {
                     if k == "renderDistance" {
-                        let cur_rd = v.trim().parse::<u32>().unwrap_or(0);
-                        let target_rd = pv.parse::<u32>().unwrap_or(12);
-                        if (has_view_mod && cur_rd >= 12) || (eff == EffectiveProfile::High && cur_rd > target_rd) {
-                            lines.push(raw_line.to_string());
-                            seen[idx] = true;
-                            replaced = true;
-                            break;
+                        if let Some((has_view_mod, eff)) = preserve_high_rd {
+                            let cur_rd = v.trim().parse::<u32>().unwrap_or(0);
+                            let target_rd = pv.parse::<u32>().unwrap_or(12);
+                            if (has_view_mod && cur_rd >= 12) || (eff == EffectiveProfile::High && cur_rd > target_rd) {
+                                lines.push(raw_line.to_string());
+                                seen[idx] = true;
+                                replaced = true;
+                                break;
+                            }
                         }
                     }
                     lines.push(format!("{}:{}", pk, pv));
@@ -545,7 +594,7 @@ pub fn optimize_graphics_options(
         }
     }
     fs::write(&options, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
-    Ok(eff)
+    Ok(())
 }
 
 /// Registers the Java executable to use High Performance GPU in Windows Graphics Preferences.
@@ -932,6 +981,38 @@ mod tests {
         assert!(raw.contains("\"ElyByAPI\""), "Must use ElyByAPI loader type");
         assert!(raw.contains("https://skinsystem.ely.by/textures/"));
         assert!(csl_dir.join("LocalSkin").join("skins").join("TestEly.png").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_afk_mode_jvm_args_and_options_txt() {
+        let dir = std::env::temp_dir().join(format!("vn_test_afk_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("options.txt"), "lang:vi_vn\nfov:90.0\nrenderDistance:12\npauseOnLostFocus:true\n").unwrap();
+
+        let mut inst = InstanceConfig::new("AFK_Test", "1.20.1", crate::config::ModLoader::Fabric);
+        inst.ram_mb = 1280;
+        inst.afk_mode = true;
+        let hw = HardwareInfo { ram_mb: 16384, ..Default::default() };
+        let args = build_jvm_args(&inst, 17, Path::new("natives"), &hw);
+        assert!(args.iter().any(|a| a == "-Xmx1280M"));
+        assert!(args.iter().any(|a| a == "-Xms256M"));
+        assert!(args.iter().any(|a| a == "-XX:+UseSerialGC"));
+        assert!(args.iter().any(|a| a == "-XX:MinHeapFreeRatio=10"));
+        assert!(args.iter().any(|a| a == "-XX:MaxHeapFreeRatio=20"));
+        assert!(!args.iter().any(|a| a == "-XX:+UseG1GC"));
+
+        apply_afk_graphics_options(&dir).unwrap();
+        let updated = fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(updated.contains("lang:vi_vn"));
+        assert!(updated.contains("fov:90.0"));
+        assert!(updated.contains("renderDistance:2"));
+        assert!(updated.contains("simulationDistance:2"));
+        assert!(updated.contains("maxFps:15"));
+        assert!(updated.contains("pauseOnLostFocus:false"));
+        assert!(updated.contains("soundCategory_master:0.0"));
 
         let _ = fs::remove_dir_all(&dir);
     }

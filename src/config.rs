@@ -1,7 +1,23 @@
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiLanguage {
+    #[default]
+    Vi,
+    En,
+}
+
+impl UiLanguage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            UiLanguage::Vi => "Tiếng Việt",
+            UiLanguage::En => "English",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OptimizationProfile {
@@ -15,10 +31,10 @@ pub enum OptimizationProfile {
 impl OptimizationProfile {
     pub fn label(&self) -> &'static str {
         match self {
-            OptimizationProfile::Auto => "Tự động theo máy",
-            OptimizationProfile::Low => "Máy yếu (Potato PC)",
-            OptimizationProfile::Balanced => "Tầm trung (Balanced)",
-            OptimizationProfile::High => "Máy khỏe (High-End)",
+            OptimizationProfile::Auto => crate::ui::tr("Tự động theo máy", "Auto"),
+            OptimizationProfile::Low => crate::ui::tr("Máy yếu (Potato PC)", "Low (Potato PC)"),
+            OptimizationProfile::Balanced => crate::ui::tr("Tầm trung (Balanced)", "Balanced"),
+            OptimizationProfile::High => crate::ui::tr("Máy khỏe (High-End)", "High-End"),
         }
     }
 }
@@ -102,6 +118,26 @@ pub struct InstanceConfig {
     pub custom_game_dir: String,
     #[serde(default)]
     pub optimization_profile: OptimizationProfile,
+    /// Optional fixed account ID bound specifically to this instance/tab (overrides sidebar active account)
+    #[serde(default)]
+    pub bound_account_id: Option<String>,
+    /// Enables ultra-light AFK/multi-tab mode (UseSerialGC + minimal options.txt + small window)
+    #[serde(default)]
+    pub afk_mode: bool,
+}
+
+/// Recommended heap RAM in MB for AFK/multi-tab launches based on MC version and loader.
+pub fn recommended_afk_ram_mb(mc_version: &str, loader: ModLoader) -> u32 {
+    let is_120_plus = if let Some(rest) = mc_version.strip_prefix("1.") {
+        rest.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0) >= 20
+    } else {
+        true
+    };
+    if is_120_plus || matches!(loader, ModLoader::Forge | ModLoader::NeoForge) {
+        1536
+    } else {
+        1280
+    }
 }
 
 pub fn make_readable_folder_id(name: &str, mc_version: &str, loader: ModLoader) -> String {
@@ -150,6 +186,8 @@ impl InstanceConfig {
             fullscreen: false,
             custom_game_dir: String::new(),
             optimization_profile: OptimizationProfile::Auto,
+            bound_account_id: None,
+            afk_mode: false,
         }
     }
 }
@@ -166,9 +204,9 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub fn label(&self) -> &'static str {
         match self {
-            ThemeMode::Light => "Sáng",
-            ThemeMode::Dark => "Tối",
-            ThemeMode::System => "Theo hệ thống",
+            ThemeMode::Light => crate::ui::tr("Sáng", "Light"),
+            ThemeMode::Dark => crate::ui::tr("Tối", "Dark"),
+            ThemeMode::System => crate::ui::tr("Theo hệ thống", "System"),
         }
     }
 }
@@ -210,9 +248,48 @@ pub struct LauncherConfig {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    #[serde(default)]
+    pub motion_reduced: bool,
+    #[serde(default)]
+    pub ui_sound_enabled: bool,
+    #[serde(default = "default_ui_sound_volume")]
+    pub ui_sound_volume: f32,
+    #[serde(default)]
+    pub ui_language: UiLanguage,
+    #[serde(skip)]
+    pub last_save_error: Option<String>,
+}
+
+fn default_ui_sound_volume() -> f32 {
+    0.85
 }
 
 pub const CONFIG_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigLoadReport {
+    pub path: PathBuf,
+    pub existed: bool,
+    pub broken_backup_path: Option<PathBuf>,
+    pub load_error: Option<String>,
+    pub save_warning: Option<String>,
+}
+
+/// Validates persisted window geometry (`x`, `y`, `width`, `height`), rejecting non-finite values,
+/// Windows minimized sentinels (`-32000`), extreme offscreen coordinates, and non-positive/too-small sizes.
+#[allow(dead_code)]
+pub fn sanitize_window_bounds(x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    if x <= -16000.0 || y <= -16000.0 || x >= 32000.0 || y >= 32000.0 {
+        return None;
+    }
+    if w <= 0.0 || h <= 0.0 || w < 64.0 || h < 64.0 || w > 16384.0 || h > 16384.0 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
 
 impl Default for LauncherConfig {
     fn default() -> Self {
@@ -236,6 +313,11 @@ impl Default for LauncherConfig {
             window_height: None,
             window_x: None,
             window_y: None,
+            motion_reduced: false,
+            ui_sound_enabled: false,
+            ui_sound_volume: default_ui_sound_volume(),
+            ui_language: UiLanguage::Vi,
+            last_save_error: None,
         }
     }
 }
@@ -251,13 +333,47 @@ impl LauncherConfig {
 
     pub fn default_appdata_data_dir() -> PathBuf {
         dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(Self::exe_dir)
             .join(".vn_launcher")
+    }
+
+    /// Normalizes a user-supplied or persisted directory path using `std::path` APIs:
+    /// - Converts bare Windows drive prefixes like `"E:"` into rooted `"E:\\"` so `.join(...)`
+    ///   never produces drive-relative paths (`"E:runtimes"`, `"E:instances"`, `"E:shared"`).
+    /// - Resolves any other relative path via `std::path::absolute`.
+    /// - Preserves drive roots (`E:\`), subdirectories, spaces, Vietnamese characters, and UNC paths.
+    pub fn normalize_data_dir(raw: &Path) -> PathBuf {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            return PathBuf::new();
+        }
+        let candidate = PathBuf::from(&trimmed);
+        #[cfg(windows)]
+        {
+            use std::path::Component;
+            let comps: Vec<Component<'_>> = candidate.components().collect();
+            if let Some(Component::Prefix(prefix)) = comps.first() {
+                if comps.len() == 1 {
+                    let mut rooted = prefix.as_os_str().to_os_string();
+                    rooted.push(std::path::MAIN_SEPARATOR_STR);
+                    return PathBuf::from(rooted);
+                }
+                if !matches!(comps.get(1), Some(Component::RootDir)) {
+                    return std::path::absolute(&candidate).unwrap_or(candidate);
+                }
+            }
+        }
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            std::path::absolute(&candidate).unwrap_or(candidate)
+        }
     }
 
     pub fn base_data_dir(&self) -> PathBuf {
         if !self.custom_data_dir.trim().is_empty() {
-            PathBuf::from(self.custom_data_dir.trim())
+            Self::normalize_data_dir(Path::new(self.custom_data_dir.trim()))
         } else if self.portable_mode {
             Self::exe_dir().join("vn_launcher_data")
         } else {
@@ -271,21 +387,66 @@ impl LauncherConfig {
             return portable_cfg;
         }
         let dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(Self::exe_dir)
             .join("VNLauncher");
         let _ = fs::create_dir_all(&dir);
         dir.join("vn_launcher_config.json")
     }
 
     pub fn load() -> Self {
+        Self::load_with_report().0
+    }
+
+    pub fn load_with_report() -> (Self, ConfigLoadReport) {
         let path = Self::config_file_path();
-        let raw = fs::read_to_string(&path).ok();
-        let parsed = raw.as_deref().and_then(|c| serde_json::from_str::<LauncherConfig>(c).ok());
-        if raw.is_some() && parsed.is_none() {
-            // Never silently lose the user's config: keep a copy before writing defaults
-            let _ = fs::copy(&path, path.with_extension("json.broken"));
-        }
-        let mut cfg = parsed.unwrap_or_default();
+        Self::load_with_report_from_path(&path)
+    }
+
+    pub fn load_with_report_from_path(path: &std::path::Path) -> (Self, ConfigLoadReport) {
+        let mut report = ConfigLoadReport {
+            path: path.to_path_buf(),
+            existed: path.is_file(),
+            broken_backup_path: None,
+            load_error: None,
+            save_warning: None,
+        };
+
+        let mut cfg = match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<LauncherConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => {
+                    report.load_error = Some(format!(
+                        "Tệp cấu hình hỏng ({}): {}",
+                        path.display(),
+                        parse_err
+                    ));
+                    // Never silently lose the user's config: keep a copy before writing defaults
+                    let backup = path.with_extension("json.broken");
+                    match fs::copy(path, &backup) {
+                        Ok(_) => report.broken_backup_path = Some(backup),
+                        Err(copy_err) => {
+                            report.save_warning = Some(format!(
+                                "Không thể sao lưu cấu hình hỏng tới {}: {}",
+                                backup.display(),
+                                copy_err
+                            ));
+                        }
+                    }
+                    LauncherConfig::default()
+                }
+            },
+            Err(read_err) => {
+                if report.existed {
+                    report.load_error = Some(format!(
+                        "Không đọc được cấu hình ({}): {}",
+                        path.display(),
+                        read_err
+                    ));
+                }
+                LauncherConfig::default()
+            }
+        };
 
         if cfg.config_version < CONFIG_VERSION {
             // Migrate v1 configs: friendlier names & safe RAM for the user's PC
@@ -303,10 +464,29 @@ impl LauncherConfig {
             }
             cfg.config_version = CONFIG_VERSION;
         }
+        if !cfg.custom_data_dir.trim().is_empty() {
+            cfg.custom_data_dir = Self::normalize_data_dir(Path::new(cfg.custom_data_dir.trim()))
+                .to_string_lossy()
+                .to_string();
+        }
+        for inst in &mut cfg.instances {
+            if !inst.custom_game_dir.trim().is_empty() {
+                inst.custom_game_dir =
+                    Self::normalize_data_dir(Path::new(inst.custom_game_dir.trim()))
+                        .to_string_lossy()
+                        .to_string();
+            }
+        }
         cfg.migrate_readable_folder_names();
         cfg.ensure_pinned_server_first();
-        let _ = cfg.save();
-        cfg
+        if let Err(e) = cfg.save_to_path_tracked(path) {
+            let msg = match report.save_warning.take() {
+                Some(prev) => format!("{}; {}", prev, e),
+                None => e,
+            };
+            report.save_warning = Some(msg);
+        }
+        (cfg, report)
     }
 
     /// Always pins the official server at index 0 and deduplicates any clones.
@@ -359,6 +539,9 @@ impl LauncherConfig {
         let count = self.instances.len();
         for i in 0..count {
             let old_id = self.instances[i].id.clone();
+            if self.instances[i].afk_mode || old_id.starts_with("afk_") {
+                continue;
+            }
             let desired = self.unique_folder_id(
                 &self.instances[i].name,
                 &self.instances[i].mc_version,
@@ -386,6 +569,22 @@ impl LauncherConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_to_path(&Self::config_file_path())
+    }
+
+    #[allow(dead_code)]
+    pub fn save_tracked(&mut self) -> Result<(), String> {
+        let path = Self::config_file_path();
+        self.save_to_path_tracked(&path)
+    }
+
+    pub fn save_to_path_tracked(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let res = self.save_to_path(path);
+        self.last_save_error = res.as_ref().err().cloned();
+        res
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
         let pinned_name = crate::branding::pinned_server_name();
         let pinned_addr = crate::branding::pinned_server_address();
         let needs_fix = self
@@ -405,7 +604,19 @@ impl LauncherConfig {
         } else {
             serde_json::to_string_pretty(self).map_err(|e| e.to_string())?
         };
-        fs::write(Self::config_file_path(), json).map_err(|e| e.to_string())
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return Err(format!(
+                        "Không tạo được thư mục cấu hình ({}): {}",
+                        parent.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        fs::write(path, json)
+            .map_err(|e| format!("Không ghi được tệp cấu hình ({}): {}", path.display(), e))
     }
 
     pub fn shared_dir(&self) -> PathBuf {
@@ -423,7 +634,7 @@ impl LauncherConfig {
     pub fn instance_dir(&self, instance_id: &str) -> PathBuf {
         if let Some(inst) = self.instances.iter().find(|i| i.id == instance_id) {
             if !inst.custom_game_dir.trim().is_empty() {
-                return PathBuf::from(inst.custom_game_dir.trim());
+                return Self::normalize_data_dir(Path::new(inst.custom_game_dir.trim()));
             }
         }
         self.instances_dir().join(instance_id)
@@ -432,7 +643,7 @@ impl LauncherConfig {
     pub fn instance_game_dir(&self, instance_id: &str) -> PathBuf {
         if let Some(inst) = self.instances.iter().find(|i| i.id == instance_id) {
             if !inst.custom_game_dir.trim().is_empty() {
-                let custom = PathBuf::from(inst.custom_game_dir.trim());
+                let custom = Self::normalize_data_dir(Path::new(inst.custom_game_dir.trim()));
                 return if custom.file_name().and_then(|n| n.to_str()) == Some(".minecraft") {
                     custom
                 } else {
@@ -642,5 +853,160 @@ mod tests {
         assert!(cfg.remove_user_server(1));
         assert_eq!(cfg.saved_servers.len(), 1);
         assert_eq!(cfg.saved_servers[0].address, "ngvsmp.asia:25616");
+    }
+
+    #[test]
+    fn test_sanitize_window_bounds_rejects_sentinels_nan_and_non_positive() {
+        assert_eq!(
+            sanitize_window_bounds(120.0, 80.0, 1120.0, 720.0),
+            Some((120.0, 80.0, 1120.0, 720.0))
+        );
+        // Negative coordinates from a left secondary monitor are valid unless extreme sentinel
+        assert_eq!(
+            sanitize_window_bounds(-1200.0, 100.0, 1120.0, 720.0),
+            Some((-1200.0, 100.0, 1120.0, 720.0))
+        );
+        // Windows minimized sentinel (-32000) & extreme values
+        assert_eq!(sanitize_window_bounds(-32000.0, -32000.0, 1120.0, 720.0), None);
+        assert_eq!(sanitize_window_bounds(40000.0, 100.0, 1120.0, 720.0), None);
+        // Non-finite
+        assert_eq!(sanitize_window_bounds(f32::NAN, 0.0, 1120.0, 720.0), None);
+        assert_eq!(sanitize_window_bounds(0.0, f32::INFINITY, 1120.0, 720.0), None);
+        assert_eq!(sanitize_window_bounds(0.0, 0.0, f32::NAN, 720.0), None);
+        // Non-positive or tiny sizes
+        assert_eq!(sanitize_window_bounds(0.0, 0.0, 0.0, 720.0), None);
+        assert_eq!(sanitize_window_bounds(0.0, 0.0, 1120.0, -10.0), None);
+        assert_eq!(sanitize_window_bounds(0.0, 0.0, 32.0, 32.0), None);
+    }
+
+    #[test]
+    fn test_load_with_report_backs_up_broken_json_and_tracks_defaults_and_save_errors() {
+        let dir = std::env::temp_dir().join(format!("vn_cfg_diag_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("vn_launcher_config.json");
+        fs::write(&cfg_path, "{ broken json !!!").unwrap();
+
+        let (cfg, report) = LauncherConfig::load_with_report_from_path(&cfg_path);
+        assert!(report.existed);
+        assert!(report.load_error.is_some());
+        assert_eq!(
+            report.broken_backup_path.as_deref(),
+            Some(dir.join("vn_launcher_config.json.broken").as_path())
+        );
+        assert!(dir.join("vn_launcher_config.json.broken").is_file());
+        assert!(!cfg.motion_reduced);
+        assert!(!cfg.ui_sound_enabled);
+        assert!(cfg.last_save_error.is_none());
+        assert!(report.save_warning.is_none());
+
+        // Legacy JSON without motion_reduced / ui_sound_enabled deserializes with both false
+        let legacy_json = r#"{"config_version":2,"username":"TestUser"}"#;
+        let parsed: LauncherConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.motion_reduced);
+        assert!(!parsed.ui_sound_enabled);
+
+        // Unwritable path (parent is a regular file) surfaces save_warning and last_save_error
+        let file_blocker = dir.join("not_a_dir");
+        fs::write(&file_blocker, "blocker").unwrap();
+        let blocked_cfg_path = file_blocker.join("vn_launcher_config.json");
+        let (blocked_cfg, blocked_rep) = LauncherConfig::load_with_report_from_path(&blocked_cfg_path);
+        assert!(blocked_rep.save_warning.is_some());
+        assert!(blocked_cfg.last_save_error.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_data_dir_drive_root_spaces_and_vietnamese() {
+        let mut cfg = LauncherConfig::default();
+
+        // 1. Bare Windows drive prefix ("E:") must become rooted ("E:\"), never drive-relative "E:runtimes"
+        cfg.custom_data_dir = "E:".to_string();
+        assert_eq!(cfg.base_data_dir(), PathBuf::from(r"E:\"));
+        assert!(cfg.base_data_dir().is_absolute());
+        assert_eq!(cfg.runtimes_dir(), PathBuf::from(r"E:\runtimes"));
+        assert_eq!(cfg.instances_dir(), PathBuf::from(r"E:\instances"));
+        assert_eq!(cfg.shared_dir(), PathBuf::from(r"E:\shared"));
+
+        // 2. Drive root with backslash ("E:\") stays rooted
+        cfg.custom_data_dir = r"E:\".to_string();
+        assert_eq!(cfg.base_data_dir(), PathBuf::from(r"E:\"));
+        assert_eq!(cfg.shared_dir(), PathBuf::from(r"E:\shared"));
+
+        // 3. Subdirectory with spaces
+        cfg.custom_data_dir = r"E:\Games Folder\VN Launcher".to_string();
+        assert_eq!(cfg.base_data_dir(), PathBuf::from(r"E:\Games Folder\VN Launcher"));
+        assert!(cfg.base_data_dir().is_absolute());
+        assert_eq!(
+            cfg.shared_dir(),
+            PathBuf::from(r"E:\Games Folder\VN Launcher\shared")
+        );
+
+        // 4. Subdirectory with Vietnamese accents & spaces
+        cfg.custom_data_dir = r"E:\Dữ liệu game\Phiên bản Việt".to_string();
+        assert_eq!(
+            cfg.base_data_dir(),
+            PathBuf::from(r"E:\Dữ liệu game\Phiên bản Việt")
+        );
+        assert!(cfg.base_data_dir().is_absolute());
+        assert_eq!(
+            cfg.runtimes_dir(),
+            PathBuf::from(r"E:\Dữ liệu game\Phiên bản Việt\runtimes")
+        );
+
+        // 5. UNC path must remain intact
+        cfg.custom_data_dir = r"\\server\share\VN Launcher".to_string();
+        assert_eq!(
+            cfg.base_data_dir(),
+            PathBuf::from(r"\\server\share\VN Launcher")
+        );
+        assert!(cfg.base_data_dir().is_absolute());
+        assert_eq!(
+            cfg.shared_dir(),
+            PathBuf::from(r"\\server\share\VN Launcher\shared")
+        );
+    }
+
+    #[test]
+    fn test_legacy_config_with_vn_ape_fields_loads_cleanly_and_preserves_settings() {
+        let json_with_vn_ape = r#"{
+            "config_version": 2,
+            "theme_mode": "dark",
+            "username": "Steve",
+            "custom_data_dir": "E:\\MinecraftVN",
+            "custom_java_path": "E:\\Java21\\bin\\java.exe",
+            "minimize_on_play": true,
+            "ui_language": "En",
+            "vn_ape": {
+                "schema_version": 1,
+                "enabled": true,
+                "auto_ram_budget": true,
+                "idle_launcher_on_play": true,
+                "local_metrics_enabled": true,
+                "gc_log_enabled": true
+            },
+            "instances": [
+                {
+                    "id": "inst-1",
+                    "name": "Survival 1.21.11",
+                    "mc_version": "1.21.11",
+                    "loader": "Fabric",
+                    "ram_mb": 4096,
+                    "custom_jvm_args": "-XX:+UseG1GC"
+                }
+            ]
+        }"#;
+        let cfg: LauncherConfig = serde_json::from_str(json_with_vn_ape)
+            .expect("Config containing legacy vn_ape block must still deserialize cleanly");
+        assert_eq!(cfg.username, "Steve");
+        assert_eq!(cfg.custom_data_dir, r"E:\MinecraftVN");
+        assert_eq!(cfg.custom_java_path, r"E:\Java21\bin\java.exe");
+        assert!(cfg.minimize_on_play);
+        assert_eq!(cfg.ui_language, UiLanguage::En);
+        assert_eq!(cfg.instances.len(), 1);
+        assert_eq!(cfg.instances[0].ram_mb, 4096);
+        assert_eq!(cfg.instances[0].custom_jvm_args, "-XX:+UseG1GC");
     }
 }

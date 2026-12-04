@@ -1,20 +1,58 @@
 pub mod accounts;
 pub mod content;
 pub mod dialogs;
+pub mod i18n;
 pub mod icons;
+
+pub use i18n::{encode_key, encode_msg, resolve_msg, t, tf, tr_fmt, I18nKey, LocalizedText};
+pub mod motion;
 pub mod optimizer_ui;
 pub mod settings_logs;
+pub mod store;
 pub mod worlds_servers;
 
 use crate::auth::Account;
-use crate::config::ThemeMode;
+use crate::config::{ThemeMode, UiLanguage};
 use eframe::egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, IconData, Pos2,
     RichText, Rounding, Stroke, Vec2,
 };
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static IS_EN_LANG: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EN_LANG: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub fn set_ui_language(lang: UiLanguage) {
+    let is_en = lang == UiLanguage::En;
+    #[cfg(test)]
+    TEST_EN_LANG.with(|c| c.set(Some(is_en)));
+    #[cfg(not(test))]
+    IS_EN_LANG.store(is_en, Ordering::Relaxed);
+}
+
+pub fn is_english() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_EN_LANG.with(|c| c.get()) {
+        return v;
+    }
+    IS_EN_LANG.load(Ordering::Relaxed)
+}
+
+pub fn tr<'a>(vi: &'a str, en: &'a str) -> &'a str {
+    if is_english() {
+        en
+    } else {
+        vi
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -513,64 +551,130 @@ pub fn make_icon() -> IconData {
     IconData { rgba, width: w, height: h }
 }
 
+fn default_avatar_pixels() -> [u8; 8 * 8 * 4] {
+    let mut pixels = [0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let idx = (y * 8 + x) * 4;
+            let col = if y < 2 {
+                [21, 128, 61, 255]
+            } else if (y == 4) && (x == 1 || x == 2 || x == 5 || x == 6) {
+                if x == 2 || x == 5 {
+                    [22, 163, 74, 255]
+                } else {
+                    [255, 255, 255, 255]
+                }
+            } else if y == 6 && (2..=5).contains(&x) {
+                [160, 102, 74, 255]
+            } else {
+                [235, 190, 155, 255]
+            };
+            pixels[idx..idx + 4].copy_from_slice(&col);
+        }
+    }
+    pixels
+}
+
+fn decode_skin_avatar_pixels(skin_path: &str) -> Option<[u8; 8 * 8 * 4]> {
+    let rgba = image::open(skin_path).ok()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return None;
+    }
+    let mut pixels = [0u8; 8 * 8 * 4];
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let base = if 8 + x < w && 8 + y < h {
+                rgba.get_pixel(8 + x, 8 + y).0
+            } else {
+                [180, 140, 110, 255]
+            };
+            let hat = if 40 + x < w && 8 + y < h {
+                rgba.get_pixel(40 + x, 8 + y).0
+            } else {
+                [0, 0, 0, 0]
+            };
+            let a = hat[3] as f32 / 255.0;
+            let idx = ((y * 8 + x) * 4) as usize;
+            for c in 0..3 {
+                pixels[idx + c] =
+                    ((hat[c] as f32 * a) + (base[c] as f32 * (1.0 - a))).round() as u8;
+            }
+            pixels[idx + 3] = 255;
+        }
+    }
+    Some(pixels)
+}
+
+#[derive(Default)]
+struct AvatarDecodeHub {
+    in_flight: HashSet<String>,
+    completed: HashMap<String, Option<[u8; 8 * 8 * 4]>>,
+}
+
+static AVATAR_DECODE_HUB: OnceLock<Mutex<AvatarDecodeHub>> = OnceLock::new();
+
 pub fn ensure_avatar_texture(
     cache: &mut std::collections::HashMap<String, egui::TextureHandle>,
     ctx: &egui::Context,
     acc: &Account,
 ) -> egui::TextureId {
+    let hub = AVATAR_DECODE_HUB.get_or_init(|| Mutex::new(AvatarDecodeHub::default()));
+
+    // Drain any completed background decodes into GPU texture cache on UI thread
+    if let Ok(mut g) = hub.lock() {
+        if let Some(decoded_opt) = g.completed.remove(&acc.id) {
+            let pixels = decoded_opt.unwrap_or_else(default_avatar_pixels);
+            let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
+            let handle =
+                ctx.load_texture(format!("avatar_{}", acc.id), img, egui::TextureOptions::NEAREST);
+            let id = handle.id();
+            cache.insert(acc.id.clone(), handle);
+            return id;
+        }
+    }
+
     if let Some(tex) = cache.get(&acc.id) {
         return tex.id();
     }
-    let mut pixels = vec![0u8; 8 * 8 * 4];
-    let loaded = if !acc.offline_skin.trim().is_empty() {
-        image::open(acc.offline_skin.trim()).ok().map(|im| im.to_rgba8())
-    } else {
-        None
-    };
-    if let Some(rgba) = loaded {
-        let (w, h) = rgba.dimensions();
-        for y in 0..8u32 {
-            for x in 0..8u32 {
-                let base = if 8 + x < w && 8 + y < h {
-                    rgba.get_pixel(8 + x, 8 + y).0
-                } else {
-                    [180, 140, 110, 255]
-                };
-                let hat = if 40 + x < w && 8 + y < h {
-                    rgba.get_pixel(40 + x, 8 + y).0
-                } else {
-                    [0, 0, 0, 0]
-                };
-                let a = hat[3] as f32 / 255.0;
-                let idx = ((y * 8 + x) * 4) as usize;
-                for c in 0..3 {
-                    pixels[idx + c] =
-                        ((hat[c] as f32 * a) + (base[c] as f32 * (1.0 - a))).round() as u8;
+
+    let skin_path = acc.offline_skin.trim().to_string();
+    if !skin_path.is_empty() {
+        let should_spawn = if let Ok(mut g) = hub.lock() {
+            g.in_flight.insert(acc.id.clone())
+        } else {
+            false
+        };
+        if should_spawn {
+            let acc_id = acc.id.clone();
+            let ctx_c = ctx.clone();
+            std::thread::spawn(move || {
+                let decoded = decode_skin_avatar_pixels(&skin_path);
+                let hub = AVATAR_DECODE_HUB.get_or_init(|| Mutex::new(AvatarDecodeHub::default()));
+                if let Ok(mut g) = hub.lock() {
+                    g.in_flight.remove(&acc_id);
+                    g.completed.insert(acc_id, decoded);
                 }
-                pixels[idx + 3] = 255;
-            }
+                ctx_c.request_repaint();
+            });
         }
-    } else {
-        for y in 0..8usize {
-            for x in 0..8usize {
-                let idx = (y * 8 + x) * 4;
-                let col = if y < 2 {
-                    [21, 128, 61, 255]
-                } else if (y == 4) && (x == 1 || x == 2 || x == 5 || x == 6) {
-                    if x == 2 || x == 5 {
-                        [22, 163, 74, 255]
-                    } else {
-                        [255, 255, 255, 255]
-                    }
-                } else if y == 6 && (2..=5).contains(&x) {
-                    [160, 102, 74, 255]
-                } else {
-                    [235, 190, 155, 255]
-                };
-                pixels[idx..idx + 4].copy_from_slice(&col);
-            }
+        let fallback_key = format!("__fallback_{}", acc.id);
+        if let Some(tex) = cache.get(&fallback_key) {
+            return tex.id();
         }
+        let pixels = default_avatar_pixels();
+        let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
+        let handle = ctx.load_texture(
+            format!("avatar_fb_{}", acc.id),
+            img,
+            egui::TextureOptions::NEAREST,
+        );
+        let id = handle.id();
+        cache.insert(fallback_key, handle);
+        return id;
     }
+
+    let pixels = default_avatar_pixels();
     let img = egui::ColorImage::from_rgba_unmultiplied([8, 8], &pixels);
     let handle = ctx.load_texture(format!("avatar_{}", acc.id), img, egui::TextureOptions::NEAREST);
     let id = handle.id();
@@ -612,6 +716,7 @@ mod tests {
                     "✓", "✕", "⚠", "⚡", "⚙", "★", "↩", "⬇", "🔄", "📂", "📁", "📦",
                     "🎨", "📌", "🗑", "📋", "💾", "🔍", "🎉", "👁", "↻", "🧵", "☕", "🌐",
                     "🎮", "💬", "🌄", "⭐", "✨", "⚒", "≥", "📜", "🔒", "🔑", "🚀",
+                    "←", "→", "↺", "📖", "📥", "⛔", "🖼", "●", "○",
                 ];
                 let mut missing = Vec::new();
                 for sym in symbols {
