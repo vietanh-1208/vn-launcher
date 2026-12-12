@@ -1,3 +1,13 @@
 {
-  "servers": []
+  "servers": [
+    {
+      "slot": 1,
+      "name": "Sv Chill",
+      "ip": "ngvsmp.asia",
+      "badge": "Mặc định",
+      "expires": null,
+      "sticky": true,
+      "in_game": true
+    }
+  ]
 }
