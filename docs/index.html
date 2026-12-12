@@ -97,7 +97,7 @@
         Trình khởi chạy Minecraft viết bằng Rust siêu nhẹ, tối ưu tốc độ tải và cài đặt Mod, Modpack, Shader chỉ với 1 click.
       </p>
       <div class="actions">
-        <a id="btn-win" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher-demo/releases/latest/download/VN-Launcher-Windows-x64.exe">
+        <a id="btn-win" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Windows-x64.exe">
           Tải cho Windows (.exe)
         </a>
         <a id="btn-android" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
@@ -106,7 +106,7 @@
         <a id="btn-android-32" class="btn btn-secondary" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
           Tải Android 32-bit (v2.0.0)
         </a>
-        <a class="btn btn-secondary" href="https://github.com/vietanh-1208/vn-launcher-demo/releases" target="_blank" rel="noopener">
+        <a class="btn btn-secondary" href="https://github.com/vietanh-1208/vn-launcher/releases" target="_blank" rel="noopener">
           Xem tất cả phiên bản
         </a>
       </div>
@@ -130,7 +130,7 @@
     <section class="downloads">
       <h2>Tải xuống theo hệ điều hành</h2>
       <div class="dl-list">
-        <a id="dl-win" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-demo/releases/latest/download/VN-Launcher-Windows-x64.exe">
+        <a id="dl-win" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Windows-x64.exe">
           Windows (64-bit) <span>.exe</span>
         </a>
         <a id="dl-android" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
@@ -139,10 +139,10 @@
         <a id="dl-android-32" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
           Android 32-bit (armeabi-v7a · Máy cũ) <span id="android32-ver-tag">v2.0.0 · .apk</span>
         </a>
-        <a id="dl-linux" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-demo/releases/latest/download/VN-Launcher-Linux-x64.tar.gz">
+        <a id="dl-linux" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Linux-x64.tar.gz">
           Linux (x64) <span>.tar.gz</span>
         </a>
-        <a id="dl-mac" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-demo/releases/latest">
+        <a id="dl-mac" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
           macOS (Intel / Apple Silicon) <span>Releases</span>
         </a>
       </div>
@@ -156,7 +156,7 @@
   </div>
 
   <script>
-    fetch("https://api.github.com/repos/vietanh-1208/vn-launcher-demo/releases/latest")
+    fetch("https://api.github.com/repos/vietanh-1208/vn-launcher/releases/latest")
       .then(r => r.ok ? r.json() : null)
       .then(data => {
         if (!data || !data.tag_name) return;
