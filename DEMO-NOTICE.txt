@@ -1,0 +1,7 @@
+VN LAUNCHER PC - DEMO SOURCE ONLY
+Da loai bo cac module quan trong/doc quyen:
+- optimizer.rs / optimizer_ui.rs (Bo toi uu FPS & preset)
+- modrinth.rs & famous_mods/packs/shaders.json
+- auth.rs / accounts.rs (Microsoft OAuth & quan ly tai khoan)
+- launcher.rs / fabric.rs / modloader.rs (Loi khoi chay & cai modloader)
+- updater.rs, windows_app.rs, installer_wizard.cs, worlds_servers.rs
