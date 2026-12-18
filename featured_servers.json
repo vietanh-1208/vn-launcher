@@ -2,8 +2,8 @@
   "servers": [
     {
       "slot": 1,
-      "name": "Sv Chill",
-      "ip": "ngvsmp.asia",
+      "name": "peacemc",
+      "ip": "peacemc.xyz",
       "badge": "Mặc định",
       "expires": null,
       "sticky": true,
