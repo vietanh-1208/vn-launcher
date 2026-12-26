@@ -3,174 +3,356 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VN-Launcher — Trình khởi chạy Minecraft nhanh, nhẹ &amp; miễn phí</title>
-  <meta name="description" content="Tải VN-Launcher chính thức cho Windows, Linux và macOS. Trình khởi chạy Minecraft nhẹ, hỗ trợ cài mod, modpack, shader nhanh chóng." />
-  <meta property="og:title" content="VN-Launcher — Trình khởi chạy Minecraft" />
-  <meta property="og:description" content="Trang tải chính thức VN-Launcher. Nhẹ, mượt, tự động tải mod, modpack và shader." />
+  <title>VN Launcher — Trình khởi chạy Minecraft PC &amp; Mobile nhanh, nhẹ, bảo mật</title>
+  <meta name="description" content="Tải VN Launcher chính thức (PC v2.8.1 &amp; Mobile v2.4.0) do Nguyễn Trọng Việt Anh phát triển. Viết bằng Rust siêu nhẹ, mã hóa token Windows DPAPI, OptiFine 1 chạm, Tủ Cape, Chơi LAN từ xa không cần VPN và Horizon 26.3." />
+  <link rel="canonical" href="https://vietanh-1208.github.io/vn-launcher/" />
+  <link rel="icon" type="image/png" href="favicon-96x96.png" />
+  <meta property="og:title" content="VN Launcher — Minecraft Launcher Việt Nam (PC &amp; Mobile)" />
+  <meta property="og:description" content="Siêu nhẹ bằng Rust, mã hóa token Microsoft Windows DPAPI, OptiFine 1 chạm, Tủ Cape, Chơi LAN từ xa không cần VPN, hỗ trợ cả PC và Android." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://vietanh-1208.github.io/vn-launcher/" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "VN Launcher",
+    "alternateName": "VN-Launcher",
+    "applicationCategory": "GameApplication",
+    "operatingSystem": "Windows 10/11 (x64), Linux (x64), macOS, Android (64-bit & 32-bit)",
+    "softwareVersion": "2.8.1",
+    "url": "https://vietanh-1208.github.io/vn-launcher/",
+    "downloadUrl": "https://github.com/vietanh-1208/vn-launcher/releases/latest",
+    "author": {
+      "@type": "Person",
+      "name": "Nguyễn Trọng Việt Anh"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "VND"
+    },
+    "description": "Trình khởi chạy Minecraft: Java Edition đa nền tảng viết bằng Rust (PC v2.8.1) và Jetpack Compose (Mobile v2.4.0). Hỗ trợ mã hóa token Windows DPAPI, xác minh chữ ký số Ed25519, OptiFine 1 chạm cho Fabric/Quilt, Thư viện Skin & Tủ Cape, Chơi LAN từ xa không cần VPN (pinggy.io, playit.gg, Terracotta P2P) và Horizon 26.3."
+  }
+  </script>
   <style>
     :root {
-      --bg: #0b0f17;
-      --card: #131a26;
-      --border: #222d40;
-      --text: #e6edf7;
-      --muted: #93a4be;
+      --bg: #080d14;
+      --bg-glow: #10261e;
+      --card: #111824;
+      --card-inner: #0c121c;
+      --border: #1e2a3c;
+      --border-hover: #22c55e;
+      --text: #edf3fa;
+      --muted: #94a6be;
       --accent: #22c55e;
       --accent-hover: #16a34a;
+      --accent-soft: rgba(34, 197, 94, 0.13);
       --blue: #3b82f6;
+      --discord: #5865f2;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top, #132036 0%, var(--bg) 55%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(ellipse 80% 45% at top, var(--bg-glow) 0%, var(--bg) 62%);
       color: var(--text);
       line-height: 1.6;
       min-height: 100vh;
     }
-    .container { max-width: 920px; margin: 0 auto; padding: 48px 20px; }
-    .badge {
-      display: inline-block;
-      padding: 6px 14px;
-      border-radius: 999px;
-      background: rgba(34, 197, 94, 0.14);
-      color: #4ade80;
-      border: 1px solid rgba(34, 197, 94, 0.35);
-      font-size: 13px;
-      font-weight: 600;
-      margin-bottom: 18px;
-    }
+    .container { max-width: 980px; margin: 0 auto; padding: 48px 20px 56px; }
     header { text-align: center; margin-bottom: 44px; }
-    h1 { font-size: clamp(32px, 5vw, 50px); font-weight: 800; letter-spacing: -0.02em; margin-bottom: 14px; }
-    .subtitle { color: var(--muted); font-size: 18px; max-width: 620px; margin: 0 auto 28px; }
-    .actions { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; }
-    .btn {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 14px 24px; border-radius: 10px; font-weight: 700; font-size: 15px;
-      text-decoration: none; transition: 0.2s; cursor: pointer;
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 18px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 14px; border-radius: 999px;
+      background: var(--accent-soft); color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      font-size: 13px; font-weight: 600;
     }
-    .btn-primary { background: var(--accent); color: #052e16; }
+    .badge-secondary {
+      background: rgba(59, 130, 246, 0.12); color: #93c5fd;
+      border-color: rgba(59, 130, 246, 0.32);
+    }
+    h1 {
+      font-size: clamp(34px, 5.5vw, 54px);
+      font-weight: 800; letter-spacing: -0.025em;
+      margin-bottom: 14px;
+      background: linear-gradient(180deg, #ffffff 30%, #bbf7d0 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .subtitle {
+      color: var(--muted); font-size: 17px;
+      max-width: 680px; margin: 0 auto 28px;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 13px 22px; border-radius: 11px; font-weight: 700; font-size: 15px;
+      text-decoration: none; transition: 0.18s ease; cursor: pointer; border: 1px solid transparent;
+    }
+    .btn-primary { background: var(--accent); color: #042510; }
     .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
-    .btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-    .btn-secondary:hover { border-color: var(--blue); }
+    .btn-secondary { background: var(--card); color: var(--text); border-color: var(--border); }
+    .btn-secondary:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .btn-discord { background: rgba(88, 101, 242, 0.16); color: #c7d2fe; border-color: rgba(88, 101, 242, 0.45); }
+    .btn-discord:hover { background: rgba(88, 101, 242, 0.28); transform: translateY(-1px); }
+
+    .section-title {
+      font-size: 20px; font-weight: 700; margin-bottom: 16px;
+      display: flex; align-items: center; gap: 10px;
+    }
+
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 18px;
-      margin-bottom: 40px;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+      margin-bottom: 36px;
     }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 22px;
+      padding: 20px;
+      transition: border-color 0.2s;
     }
-    .card h3 { font-size: 17px; margin-bottom: 8px; color: #fff; }
+    .card:hover { border-color: rgba(34, 197, 94, 0.45); }
+    .card h3 { font-size: 16px; margin-bottom: 8px; color: #fff; }
     .card p { font-size: 14px; color: var(--muted); }
-    .downloads {
+
+    .panel {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 26px;
-      margin-bottom: 36px;
+      padding: 24px;
+      margin-bottom: 28px;
     }
-    .downloads h2 { font-size: 20px; margin-bottom: 14px; }
-    .dl-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+
+    .dl-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(275px, 1fr));
+      gap: 12px;
+    }
     .dl-item {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 12px 16px; border-radius: 10px;
-      background: #0e141f; border: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 14px;
+      padding: 13px 16px; border-radius: 11px;
+      background: var(--card-inner); border: 1px solid var(--border);
       color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600;
+      transition: border-color 0.18s, transform 0.18s;
     }
-    .dl-item:hover { border-color: var(--accent); }
-    .dl-item span { color: var(--accent); font-size: 13px; }
-    footer { text-align: center; color: var(--muted); font-size: 13px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .dl-item:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .dl-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .dl-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
+    .dl-tag {
+      color: #4ade80; background: var(--accent-soft);
+      border: 1px solid rgba(34, 197, 94, 0.28);
+      padding: 3px 9px; border-radius: 999px;
+      font-size: 12px; font-weight: 700;
+      white-space: nowrap; flex-shrink: 0;
+    }
+
+    .sec-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .sec-pill {
+      font-size: 12.5px; font-weight: 600; color: #cbd5e1;
+      background: var(--card-inner); border: 1px solid var(--border);
+      padding: 5px 11px; border-radius: 8px;
+    }
+    .sha-box {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--card-inner); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px; margin: 12px 0;
+    }
+    .sha-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; color: #86efac; word-break: break-all;
+    }
+    .btn-mini {
+      background: var(--accent-soft); color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 7px; padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-decoration: none; white-space: nowrap;
+    }
+    .btn-mini:hover { background: rgba(34, 197, 94, 0.24); }
+    .sec-note { font-size: 13.5px; color: var(--muted); margin-top: 8px; }
+    .sec-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+
+    footer {
+      text-align: center; color: var(--muted); font-size: 13px;
+      padding-top: 20px; border-top: 1px solid var(--border);
+    }
     footer a { color: #60a5fa; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <div class="badge" id="version-badge">Phiên bản mới nhất</div>
-      <h1>VN-Launcher</h1>
+      <div class="badges">
+        <span class="badge" id="version-badge">PC mới nhất: v2.8.1</span>
+        <span class="badge badge-secondary" id="mobile-badge">Mobile mới nhất: v2.4.0</span>
+      </div>
+      <h1>VN Launcher</h1>
       <p class="subtitle">
-        Trình khởi chạy Minecraft viết bằng Rust siêu nhẹ, tối ưu tốc độ tải và cài đặt Mod, Modpack, Shader chỉ với 1 click.
+        Trình khởi chạy Minecraft: Java Edition cho <strong>PC &amp; Android</strong> do lập trình viên Việt Nam phát triển.
+        Viết bằng <strong>Rust</strong> siêu nhẹ, bảo mật tài khoản bản quyền chuẩn <strong>Windows DPAPI</strong>, tích hợp <strong>OptiFine 1 chạm</strong> &amp; <strong>Chơi LAN từ xa không cần VPN</strong>.
       </p>
       <div class="actions">
-        <a id="btn-win" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Windows-x64.exe">
-          Tải cho Windows (.exe)
+        <a id="btn-win" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
+          Tải PC Windows (.exe)
         </a>
         <a id="btn-android" class="btn btn-primary" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
-          Tải Android 64-bit (v2.0.0)
+          Tải Android 64-bit (v2.4.0)
         </a>
         <a id="btn-android-32" class="btn btn-secondary" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
-          Tải Android 32-bit (v2.0.0)
+          Android 32-bit (v2.4.0)
         </a>
-        <a class="btn btn-secondary" href="https://github.com/vietanh-1208/vn-launcher/releases" target="_blank" rel="noopener">
-          Xem tất cả phiên bản
+        <a class="btn btn-discord" href="https://discord.gg/gmRfdF342s" target="_blank" rel="noopener">
+          Discord Hỗ trợ
         </a>
       </div>
     </header>
 
-    <section class="grid">
+    <section class="grid" aria-label="Tính năng nổi bật">
       <div class="card">
-        <h3>Siêu nhẹ &amp; Nhanh</h3>
-        <p>Xây dựng bằng Rust, khởi động tức thì, ít tốn RAM hơn các launcher truyền thống.</p>
+        <h3>⚡ Siêu nhẹ bằng Rust &amp; Khử lag</h3>
+        <p>Khởi động tức thì, tối ưu mượt tab Mod &amp; Kho tải, hỗ trợ treo đa tab AFK siêu nhẹ (15 FPS, không pause khi ẩn) và tự động dự phòng GPU.</p>
       </div>
       <div class="card">
-        <h3>Mod, Modpack &amp; Shader</h3>
-        <p>Tích hợp sẵn danh sách mod, modpack và shader phổ biến để cài nhanh trong vài giây.</p>
+        <h3>🎯 OptiFine 1 chạm &amp; Kho Mod</h3>
+        <p>Hỗ trợ Vanilla, Fabric, Quilt, NeoForge, Forge. Cài gói OptiFine 1 chạm (Sodium, Iris Shader, Zoom, Đèn động), Modrinth, CurseForge &amp; nhập Modpack.</p>
       </div>
       <div class="card">
-        <h3>Tải ổn định</h3>
-        <p>Hỗ trợ fallback mirror tự động khi mạng chập chờn hoặc nghẽn kết nối quốc tế.</p>
+        <h3>🌐 Chơi LAN từ xa không cần VPN</h3>
+        <p>Rủ bạn bè vào thế giới không cần Radmin VPN / Hamachi: PC tích hợp <strong>pinggy.io &amp; playit.gg</strong> tự quét cổng, Mobile bật sẵn <strong>Terracotta P2P</strong>.</p>
+      </div>
+      <div class="card">
+        <h3>🔒 Bảo mật tài khoản Premium (DPAPI)</h3>
+        <p>Đăng nhập thẳng Microsoft chính chủ, cửa sổ ẩn danh riêng tư + tùy chọn trình duyệt ngoài. Toàn bộ token mã hóa bằng <strong>Windows DPAPI</strong> &amp; ký số <strong>Ed25519</strong>.</p>
+      </div>
+      <div class="card">
+        <h3>🧥 Thư viện Skin 3D &amp; Tủ Cape</h3>
+        <p>Xem trước Skin 3D, đổi dáng Classic/Slim, tải lên Mojang &amp; mở Tủ Cape chính chủ. Hỗ trợ đầy đủ tài khoản Microsoft, Ely.by và Offline.</p>
+      </div>
+      <div class="card">
+        <h3>📱 Mobile Dọc → Ngang &amp; Horizon 26.3</h3>
+        <p>Mặc định mở dọc dễ dùng bằng 1 tay, vào game tự xoay ngang. Bản 64-bit vào thẳng <strong>Horizon 26.3</strong>; bản 32-bit tối ưu nhẹ hơn ~63 MB, hết màn hình đen.</p>
       </div>
     </section>
 
-    <section class="downloads">
-      <h2>Tải xuống theo hệ điều hành</h2>
+    <section class="panel" aria-label="Tải xuống theo hệ điều hành">
+      <h2 class="section-title">Tải xuống theo hệ điều hành</h2>
       <div class="dl-list">
-        <a id="dl-win" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Windows-x64.exe">
-          Windows (64-bit) <span>.exe</span>
+        <a id="dl-win" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
+          <div class="dl-name">
+            <span>Windows (64-bit)</span>
+            <span class="dl-sub">Bộ cài Inno Setup · Tự động cập nhật</span>
+          </div>
+          <span class="dl-tag" id="win-ver-tag">v2.8.1 · .exe</span>
         </a>
         <a id="dl-android" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
-          Android 64-bit (arm64-v8a · Chính thức) <span id="android-ver-tag">v2.0.0 · .apk</span>
+          <div class="dl-name">
+            <span>Android 64-bit (arm64-v8a)</span>
+            <span class="dl-sub">Khuyên dùng · Horizon 26.3 &amp; Shader</span>
+          </div>
+          <span class="dl-tag" id="android-ver-tag">v2.4.0 · .apk</span>
         </a>
         <a id="dl-android-32" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases/latest" target="_blank" rel="noopener">
-          Android 32-bit (armeabi-v7a · Máy cũ) <span id="android32-ver-tag">v2.0.0 · .apk</span>
+          <div class="dl-name">
+            <span>Android 32-bit (armeabi-v7a)</span>
+            <span class="dl-sub">Máy đời cũ · Fix đen màn hình (-63 MB)</span>
+          </div>
+          <span class="dl-tag" id="android32-ver-tag">v2.4.0 · .apk</span>
         </a>
-        <a id="dl-linux" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest/download/VN-Launcher-Linux-x64.tar.gz">
-          Linux (x64) <span>.tar.gz</span>
+        <a id="dl-linux" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
+          <div class="dl-name">
+            <span>Linux (x64)</span>
+            <span class="dl-sub">Ubuntu / Arch / Fedora</span>
+          </div>
+          <span class="dl-tag">.tar.gz</span>
         </a>
-        <a id="dl-mac" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
-          macOS (Intel / Apple Silicon) <span>Releases</span>
+        <a id="dl-mac-arm" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
+          <div class="dl-name">
+            <span>macOS (Apple Silicon)</span>
+            <span class="dl-sub">Chip M1 / M2 / M3 / M4</span>
+          </div>
+          <span class="dl-tag">arm64</span>
+        </a>
+        <a id="dl-mac-x64" class="dl-item" href="https://github.com/vietanh-1208/vn-launcher/releases/latest">
+          <div class="dl-name">
+            <span>macOS (Intel)</span>
+            <span class="dl-sub">MacBook / iMac x86_64</span>
+          </div>
+          <span class="dl-tag">x64</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Bảo mật và kiểm chứng tệp tải">
+      <h2 class="section-title">🛡 Minh bạch &amp; Kiểm chứng An toàn</h2>
+      <div class="sec-pills">
+        <span class="sec-pill">🔒 Token mã hóa Windows DPAPI</span>
+        <span class="sec-pill">🔑 Xác minh server Ed25519</span>
+        <span class="sec-pill">📦 Bộ cài Inno Setup chuẩn</span>
+        <span class="sec-pill">🚫 Không Adware / Không chèn mod lạ</span>
+      </div>
+      <div class="sha-box">
+        <div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:2px;">SHA-256 bản cài Windows mới nhất (<code>VN-Launcher-Win-Setup-v2.8.1.exe</code>):</div>
+          <div class="sha-code" id="sha-value">A1C8D1FE60A183EB157072AD22BD1A1EC315139B1FE9F7B44FF437DB4034D5D3</div>
+        </div>
+        <button class="btn-mini" id="btn-copy-sha" type="button">Copy SHA-256</button>
+      </div>
+      <p class="sec-note">
+        <strong>Lưu ý Windows SmartScreen:</strong> Vì đây là dự án cá nhân miễn phí chưa mua chứng chỉ Code Signing của Microsoft, Windows có thể hiện cảnh báo "Unknown publisher" ở lần cài đầu. Hãy chỉ tải từ trang chính thức này hoặc GitHub Releases, đối chiếu mã SHA-256 ở trên, sau đó chọn <em>More info → Run anyway</em>.
+      </p>
+      <div class="sec-actions">
+        <a class="btn-mini" href="https://www.virustotal.com/gui/file/a1c8d1fe60a183eb157072ad22bd1a1ec315139b1fe9f7b44ff437db4034d5d3" target="_blank" rel="noopener">
+          🔍 Kiểm tra trên VirusTotal
+        </a>
+        <a class="btn-mini" href="https://github.com/vietanh-1208/vn-launcher/releases" target="_blank" rel="noopener">
+          📦 Tất cả phiên bản PC
+        </a>
+        <a class="btn-mini" href="https://github.com/vietanh-1208/vn-launcher-mobile/releases" target="_blank" rel="noopener">
+          📱 Tất cả phiên bản Mobile
         </a>
       </div>
     </section>
 
     <footer>
       <p>
-        Mã nguồn mở trên <a href="https://github.com/vietanh-1208/vn-launcher" target="_blank" rel="noopener">GitHub</a> &bull; VN-Launcher
+        VN Launcher &bull; Phát triển bởi <strong>Nguyễn Trọng Việt Anh (Vanh)</strong> &bull;
+        <a href="https://discord.gg/gmRfdF342s" target="_blank" rel="noopener">Cộng đồng Discord</a> &bull;
+        <a href="https://github.com/vietanh-1208/vn-launcher/releases" target="_blank" rel="noopener">GitHub Releases</a>
       </p>
     </footer>
   </div>
 
   <script>
+    document.getElementById("btn-copy-sha").addEventListener("click", () => {
+      const val = document.getElementById("sha-value").textContent.trim();
+      navigator.clipboard?.writeText(val).then(() => {
+        const b = document.getElementById("btn-copy-sha");
+        b.textContent = "Đã copy!";
+        setTimeout(() => { b.textContent = "Copy SHA-256"; }, 1800);
+      });
+    });
+
     fetch("https://api.github.com/repos/vietanh-1208/vn-launcher/releases/latest")
       .then(r => r.ok ? r.json() : null)
       .then(data => {
         if (!data || !data.tag_name) return;
-        document.getElementById("version-badge").textContent = "Phiên bản mới nhất: " + data.tag_name;
+        document.getElementById("version-badge").textContent = "PC mới nhất: " + data.tag_name;
+        document.getElementById("win-ver-tag").textContent = data.tag_name + " · .exe";
         const assets = data.assets || [];
-        const win = assets.find(a => a.name.endsWith(".exe"));
-        const lin = assets.find(a => a.name.includes("Linux") && a.name.endsWith(".tar.gz"));
+        const win = assets.find(a => a.name.toLowerCase().endsWith(".exe"));
+        const lin = assets.find(a => a.name.toLowerCase().includes("linux") && a.name.endsWith(".tar.gz"));
+        const macArm = assets.find(a => a.name.toLowerCase().includes("applesilicon") || a.name.toLowerCase().includes("arm64"));
+        const macIntel = assets.find(a => a.name.toLowerCase().includes("intel"));
         if (win) {
           document.getElementById("btn-win").href = win.browser_download_url;
           document.getElementById("dl-win").href = win.browser_download_url;
         }
-        if (lin) {
-          document.getElementById("dl-linux").href = lin.browser_download_url;
-        }
+        if (lin) document.getElementById("dl-linux").href = lin.browser_download_url;
+        if (macArm) document.getElementById("dl-mac-arm").href = macArm.browser_download_url;
+        if (macIntel) document.getElementById("dl-mac-x64").href = macIntel.browser_download_url;
       })
       .catch(() => {});
 
@@ -178,6 +360,7 @@
       .then(r => r.ok ? r.json() : null)
       .then(data => {
         if (!data || !data.tag_name) return;
+        document.getElementById("mobile-badge").textContent = "Mobile mới nhất: " + data.tag_name;
         const assets = data.assets || [];
         const apk32 = assets.find(a => a.name.endsWith(".apk") && (a.name.toLowerCase().includes("32bit") || a.name.toLowerCase().includes("armeabi")));
         const apk64 = assets.find(a => a.name.endsWith(".apk") && !a.name.toLowerCase().includes("32bit") && !a.name.toLowerCase().includes("armeabi"));
@@ -188,7 +371,7 @@
         const tag64 = document.getElementById("android-ver-tag");
         const tag32 = document.getElementById("android32-ver-tag");
         if (btn) btn.textContent = "Tải Android 64-bit (" + data.tag_name + ")";
-        if (btn32) btn32.textContent = "Tải Android 32-bit (" + data.tag_name + ")";
+        if (btn32) btn32.textContent = "Android 32-bit (" + data.tag_name + ")";
         if (tag64) tag64.textContent = data.tag_name + " · .apk";
         if (tag32) tag32.textContent = data.tag_name + " · .apk";
         if (apk64) {
